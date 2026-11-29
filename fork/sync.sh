@@ -34,6 +34,7 @@ pnpm install --frozen-lockfile
 node fork/brand.mjs
 node fork/icons.mjs
 node fork/brand.mjs --check
-git add -A
+# read-tree already staged upstream's new files; -u keeps untracked local files out of the merge.
+git add -u
 
 echo "Merged $ref with the fork layer. Review, run checks, then: git commit"
