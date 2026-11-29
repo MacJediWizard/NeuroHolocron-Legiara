@@ -32,9 +32,11 @@ git add -- $paths
 
 pnpm install --frozen-lockfile
 node fork/brand.mjs
-node fork/icons.mjs
+icons=$(node fork/icons.mjs | sed -n 's/^wrote //p')
 node fork/brand.mjs --check
-# read-tree already staged upstream's new files; -u keeps untracked local files out of the merge.
-git add -u
+# read-tree already staged upstream's new files and -u keeps untracked local files out of the
+# merge, so only the icons, which include files upstream lacks, are added by name.
+# shellcheck disable=SC2086
+git add -u -- . && git add -- $icons
 
 echo "Merged $ref with the fork layer. Review, run checks, then: git commit"
