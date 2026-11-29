@@ -77,6 +77,10 @@ const FIXTURES = {
   "apps/web/src/pages/model-settings/ModelRoleSettings.test.tsx": [
     [/"ChatRakazo credits"/g, `"Chat${NAME} credits"`],
   ],
+  // Compose files download from this repository's raw path.
+  "infra/compose/install-images-pull-never.smoke.sh": [
+    [/(?<=['"])rakazo(?=\/\S*\/infra\/compose)/g, REPO],
+  ],
   // The expected prune filters are sorted; upstream's owner sorts before the example fork's.
   "infra/compose/install-images-image-cleanup.smoke.sh":
     OWNER > "example"
