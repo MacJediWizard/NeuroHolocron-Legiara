@@ -22,7 +22,7 @@ const UPSTREAM_REPO = /\b(?:rakazobot|elie222)(\\*)\/rakazo\b/gi;
 const SKIP_FILES = [
   /^fork\//,
   /^\.claude\/CLAUDE\.md$/,
-  /^docs\/fork[^/]*\.md$/,
+  /^docs\/fork\.md$/,
   /^\.github\/workflows\/fork-[^/]+$/,
   /(^|\/)CHANGELOG\.md$/,
   /^(LICENSE|NOTICE)$/,
@@ -63,7 +63,7 @@ const REWRITES = [
 // Tests whose fixtures spell the name in a form the rules above leave alone: lowercase spellings
 // compared case-insensitively with a renamed one, the name lowercased by the code under test, and
 // text concatenated straight onto the name. A sync whose tests fail on the name lands here.
-const LOWERCASE_NAME = [/(?<![@/_\-.A-Za-z])rakazo(?![\-_/A-Za-z])/g, name];
+const LOWERCASE_NAME = [/(?<![@/_\-.A-Za-z])rakazo(?![-_/A-Za-z])/g, name];
 const FIXTURES = {
   "apps/desktop/src/main/auth/passkeys.test.ts": [LOWERCASE_NAME],
   "packages/adapters/src/computers/screens/desktop-sandbox-paths.test.ts": [LOWERCASE_NAME],
@@ -77,6 +77,11 @@ const FIXTURES = {
   "apps/web/src/pages/model-settings/ModelRoleSettings.test.tsx": [
     [/"ChatRakazo credits"/g, `"Chat${NAME} credits"`],
   ],
+  // The expected prune filters are sorted; upstream's owner sorts before the example fork's.
+  "infra/compose/install-images-image-cleanup.smoke.sh":
+    OWNER > "example"
+      ? [[/^(expected=")(--force \S+ \S+ )(--force \S+ \S+example\/rakazo-fork )"$/g, '$1$3$2"']]
+      : [],
 };
 
 const isText = (bytes) => !bytes.subarray(0, 8192).includes(0);

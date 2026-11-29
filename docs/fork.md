@@ -14,7 +14,7 @@ brand applied; nothing else is changed by hand.
 | `fork/icons.mjs`                     | Writes every platform icon from `fork/icon.png`                       |
 | `fork/sync.sh`                       | Pulls upstream and re-applies the layer                               |
 | `.github/workflows/fork-*.yml`       | Fork-only CI                                                          |
-| `.claude/CLAUDE.md`, `docs/fork*.md` | Fork instructions and docs                                            |
+| `.claude/CLAUDE.md`, `docs/fork.md`  | Fork instructions and docs                                            |
 
 The brand rewrite leaves upstream's name in changelogs, LICENSE and NOTICE (credit), database
 migrations (checksummed), lockfiles, lines marked `brand:keep`, and workflow lines that test
