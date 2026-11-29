@@ -1,0 +1,1315 @@
+import { randomUUID } from "node:crypto";
+import { onError } from "@orpc/server";
+import { RPCHandler } from "@orpc/server/fetch";
+import type { TransactionalEmail } from "@rakazo/adapter-kit";
+import type { ProtectedBrowserLauncher } from "@rakazo/adapters";
+import { EncryptedSecretStore, ProtectedBrowserError } from "@rakazo/adapters";
+import type { Actor } from "@rakazo/contracts";
+import { deferred } from "@rakazo/core/test-async";
+import type { PrismaClient } from "@rakazo/db";
+import {
+  acceptOrganizationInvitation,
+  asSystem,
+  assertNoOwnedOrganizationWithMembers,
+  createDb,
+  createThreadEvents,
+  installAuditEventStore,
+  leaveOrganizationSpaces,
+  lockOrganizationMembers,
+  OrganizationAdminRequiredError,
+  OwnedOrganizationHasMembersError,
+  publishOrganizationChange,
+  revokeOrganizationMember,
+} from "@rakazo/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { RouterDeps } from "../router.js";
+import { createRouter } from "../router.js";
+import { handleRpcError } from "../rpc-errors.js";
+
+const describePostgres =
+  process.env.VERIFY_DATABASE && process.env.DATABASE_URL ? describe : describe.skip;
+
+const webOrigin = "https://app.example.test";
+
+describePostgres("organization members and invitations (PostgreSQL)", () => {
+  let db: ReturnType<typeof createDb>;
+  let prisma: PrismaClient;
+  let system: PrismaClient;
+  let handler: RPCHandler<Record<string, unknown>>;
+  const encryption = new EncryptedSecretStore("fake-organization-session-key");
+  const siteStorage = {
+    cookies: [],
+    origins: [
+      {
+        origin: "https://example.test",
+        localStorage: [{ name: "session", value: "fake-session-value" }],
+      },
+      {
+        origin: "https://unrelated.example.test",
+        localStorage: [{ name: "session", value: "fake-unrelated-value" }],
+      },
+    ],
+  };
+  const launch = vi.fn<ProtectedBrowserLauncher>(async () => ({ storageState: siteStorage }));
+  const signInInput = {
+    url: "https://example.test/sign-in",
+    usernameLabel: "Username",
+    username: "fake-username",
+    passwordLabel: "Password",
+    password: " fake-password ",
+    submitLabel: "Sign in",
+    successHeading: "Account",
+  };
+
+  const syncSeats = vi.fn(async (_organizationId: string) => undefined);
+  const publishRosterChange = vi.fn(async (_change: unknown) => undefined);
+  /** The topics organization signals went to, as the fanout received them. */
+  const organizationSignals: string[] = [];
+  const fanout = {
+    publish: async (topic: string) => {
+      organizationSignals.push(topic);
+    },
+  };
+  const sent: TransactionalEmail[] = [];
+  const email = {
+    send: vi.fn(async (message: TransactionalEmail) => {
+      sent.push(message);
+    }),
+    describe: () => ({ id: "test" }),
+  };
+  const users: string[] = [];
+  const organizations: string[] = [];
+
+  type Person = { id: string; email: string; organizationId: string; actor: Actor };
+
+  async function person(name: string, { verified = true } = {}): Promise<Person> {
+    const id = `org-${name.replaceAll(" ", "-").toLowerCase()}-${randomUUID()}`;
+    const address = `${id}@example.test`;
+    users.push(id);
+    organizations.push(id);
+    const createdAt = new Date();
+    await system.user.create({ data: { id, name, email: address, emailVerified: verified } });
+    await system.organization.create({ data: { id, name: "Personal", slug: id, createdAt } });
+    await system.member.create({
+      data: { id: `m-${id}`, organizationId: id, userId: id, role: "owner", createdAt },
+    });
+    await system.space.create({
+      data: { id, organizationId: id, name: "Personal", isDefault: true, createdByUserId: id },
+    });
+    await system.spaceMember.create({
+      data: {
+        id: `sm-${id}`,
+        spaceId: id,
+        organizationId: id,
+        userId: id,
+        role: "owner",
+        createdAt,
+      },
+    });
+    return {
+      id,
+      email: address,
+      organizationId: id,
+      actor: { userId: id, spaceId: id, email: address, isDeploymentOwner: false },
+    };
+  }
+
+  async function call(actor: Actor, path: string, input: unknown, signal?: AbortSignal) {
+    const { response } = await handler.handle(
+      new Request(`http://127.0.0.1/rpc/${path}`, {
+        method: "POST",
+        signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ json: input }),
+      }),
+      { prefix: "/rpc", context: { actor } },
+    );
+    const body = (await response!.json()) as { json: Record<string, unknown> };
+    return { status: response!.status, json: body.json };
+  }
+
+  async function invite(inviter: Person, organizationId: string, address: string) {
+    const created = await call(inviter.actor, "organizations/invitations/create", {
+      organizationId,
+      email: address,
+    });
+    expect(created.status).toBe(200);
+    return new URL(created.json.url as string).pathname.split("/").at(-1)!;
+  }
+
+  /** Invites and accepts, returning the new member's actor in their own new Space. */
+  async function join(inviter: Person, invitee: Person): Promise<Actor> {
+    const invitationId = await invite(inviter, inviter.organizationId, invitee.email);
+    const accepted = await call(invitee.actor, "organizations/invitations/accept", {
+      invitationId,
+    });
+    expect(accepted.status).toBe(200);
+    return { ...invitee.actor, spaceId: accepted.json.spaceId as string };
+  }
+
+  async function sharedSpace(owner: Person, name: string): Promise<string> {
+    const spaceId = randomUUID();
+    await system.space.create({
+      data: { id: spaceId, organizationId: owner.organizationId, name, createdByUserId: owner.id },
+    });
+    await system.spaceMember.create({
+      data: {
+        id: randomUUID(),
+        spaceId,
+        organizationId: owner.organizationId,
+        userId: owner.id,
+        role: "owner",
+        createdAt: new Date(),
+      },
+    });
+    return spaceId;
+  }
+
+  function role(organizationId: string, userId: string) {
+    return system.member.findUnique({
+      where: { organizationId_userId: { organizationId, userId } },
+      select: { role: true },
+    });
+  }
+
+  beforeAll(async () => {
+    db = createDb(process.env.DATABASE_URL!);
+    prisma = db.prisma;
+    system = asSystem(prisma);
+    installAuditEventStore(prisma);
+    const deps = {
+      prisma,
+      organizationLoginBrowser: { launch, encryption },
+      billing: { syncSeats },
+      email,
+      jobs: { cancel: vi.fn(async () => undefined), enqueue: vi.fn(async () => undefined) },
+      events: {
+        ...createThreadEvents(prisma),
+        notify: vi.fn(async () => undefined),
+        publishRosterChange,
+        publishOrganizationChange: (organizationId: string, alsoUserIds?: readonly string[]) =>
+          publishOrganizationChange(prisma, fanout as never, organizationId, alsoUserIds),
+      },
+      env: {
+        agentRuntime: "scripted",
+        defaultProvider: "fake",
+        defaultModel: "fake-model",
+        webOrigin,
+        screenProxySecret: "fake-test-secret",
+        invitationRecipientKey: "fake-recipient-key",
+        sandboxProvider: "fake",
+      },
+      dataDir: "/tmp/rakazo-organization-members-test",
+    } as unknown as RouterDeps;
+    handler = new RPCHandler(createRouter(deps), {
+      clientInterceptors: [
+        onError((error, { path, signal }) => handleRpcError(error, path, signal)),
+      ],
+    });
+  });
+
+  afterAll(async () => {
+    if (!prisma) return;
+    await system.organization.deleteMany({ where: { id: { in: organizations } } });
+    await system.user.deleteMany({ where: { id: { in: users } } });
+    await prisma.$disconnect();
+    await db.pool.end();
+  });
+
+  it("restricts organization login management to the active organization's admins", async () => {
+    const owner = await person("vault-owner");
+    const member = await person("vault-member");
+    const memberActor = await join(owner, member);
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test/sign-in",
+      botIds: [],
+    });
+    expect(created).toMatchObject({
+      status: 200,
+      json: { name: "Example account", origin: "https://example.test", botIds: [] },
+    });
+    expect((await call(memberActor, "organizations/vault/list", undefined)).status).toBe(403);
+    const loginId = created.json.id as string;
+    expect((await call(member.actor, "organizations/vault/remove", { loginId })).status).toBe(404);
+    expect((await call(owner.actor, "organizations/vault/remove", { loginId })).status).toBe(200);
+  });
+
+  it("persists only same-site session data, encrypted and absent from RPC responses", async () => {
+    const owner = await person("session-owner");
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const loginId = created.json.id as string;
+    const signedIn = await call(owner.actor, "organizations/vault/signIn", {
+      loginId,
+      ...signInInput,
+    });
+    expect(launch).toHaveBeenLastCalledWith(
+      {
+        mode: "sign-in",
+        url: signInInput.url,
+        steps: [
+          { kind: "fill", role: "textbox", name: "Username", text: "fake-username" },
+          { kind: "fill", role: "textbox", name: "Password", text: " fake-password " },
+          { kind: "click", role: "button", name: "Sign in" },
+          { kind: "wait", role: "heading", name: "Account" },
+        ],
+      },
+      expect.any(AbortSignal),
+    );
+    expect(signedIn).toMatchObject({ status: 200, json: { id: loginId, hasSession: true } });
+    expect(signedIn.json).not.toHaveProperty("sessionCipher");
+    const row = await system.organizationLogin.findUniqueOrThrow({ where: { id: loginId } });
+    expect(row.sessionCipher).toMatch(/^v2:/);
+    const decoded = await encryption.load(row.sessionCipher!, loginId);
+    expect(JSON.parse(decoded)).toEqual({ cookies: [], origins: [siteStorage.origins[0]] });
+  });
+
+  it("rejects caller-supplied browser steps before launch", async () => {
+    const owner = await person("script-owner");
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const previousCalls = launch.mock.calls.length;
+    const result = await call(owner.actor, "organizations/vault/signIn", {
+      loginId: created.json.id,
+      ...signInInput,
+      steps: [{ kind: "click", role: "button", name: "Other action" }],
+    });
+    expect(result.status).toBe(400);
+    expect(launch.mock.calls).toHaveLength(previousCalls);
+  });
+
+  it.each(["revokeSession", "remove"] as const)(
+    "audits committed session saves and %s with only safe metadata",
+    async (operation) => {
+      const owner = await person(`session-audit-${operation}`);
+      const created = await call(owner.actor, "organizations/vault/create", {
+        name: "Example account",
+        origin: "https://example.test",
+        botIds: [],
+      });
+      const loginId = created.json.id as string;
+      expect(
+        (await call(owner.actor, "organizations/vault/signIn", { loginId, ...signInInput })).status,
+      ).toBe(200);
+      expect(
+        (await call(owner.actor, `organizations/vault/${operation}`, { loginId })).status,
+      ).toBe(200);
+      expect(
+        await system.auditEvent.findMany({
+          where: { organizationId: owner.organizationId, targetType: "organization_login_session" },
+          select: { action: true, actorId: true, spaceId: true, metadata: true },
+          orderBy: { action: "asc" },
+        }),
+      ).toEqual([
+        {
+          action: "credential.changed",
+          actorId: owner.id,
+          spaceId: owner.actor.spaceId,
+          metadata: {
+            procedure: "organizations.vault.signIn",
+            kind: "organization_login_session",
+            loginId,
+          },
+        },
+        {
+          action: "credential.deleted",
+          actorId: owner.id,
+          spaceId: owner.actor.spaceId,
+          metadata: {
+            procedure: `organizations.vault.${operation}`,
+            kind: "organization_login_session",
+            loginId,
+          },
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    [new ProtectedBrowserError("sign-in-rejected"), 400],
+    [new ProtectedBrowserError("configuration"), 503],
+    [new ProtectedBrowserError("capacity"), 503],
+    [new ProtectedBrowserError("timeout"), 503],
+    [new Error("fake-private-browser-output"), 500],
+  ])("returns a safe status for a protected browser failure (%#)", async (error, status) => {
+    const owner = await person("session-failure");
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    launch.mockRejectedValueOnce(error);
+    const result = await call(owner.actor, "organizations/vault/signIn", {
+      loginId: created.json.id,
+      ...signInInput,
+    });
+    expect(result.status).toBe(status);
+    expect(JSON.stringify(result.json)).not.toContain("fake-private-browser-output");
+  });
+
+  it("keeps a session revoked if a pending sign-in finishes afterward", async () => {
+    const owner = await person("revoke-owner");
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const loginId = created.json.id as string;
+    const browserStarted = deferred<void>();
+    const browserFinished = deferred<{ storageState: typeof siteStorage }>();
+    launch.mockImplementationOnce(() => {
+      browserStarted.resolve();
+      return browserFinished.promise;
+    });
+    const pending = call(owner.actor, "organizations/vault/signIn", { loginId, ...signInInput });
+    await browserStarted.promise;
+    const revoked = await call(owner.actor, "organizations/vault/revokeSession", { loginId });
+    browserFinished.resolve({ storageState: siteStorage });
+    expect(revoked).toMatchObject({ status: 200, json: { hasSession: false } });
+    expect((await pending).status).toBe(409);
+    const row = await system.organizationLogin.findUniqueOrThrow({ where: { id: loginId } });
+    expect(row.sessionCipher).toBeNull();
+    expect(
+      await system.auditEvent.count({
+        where: { organizationId: owner.organizationId, action: "credential.changed" },
+      }),
+    ).toBe(0);
+  });
+
+  it("admits one sign-in per organization across admins and logins", async () => {
+    const owner = await person("concurrent-owner");
+    const admin = await person("concurrent-admin");
+    const adminActor = await join(owner, admin);
+    await system.member.update({
+      where: { organizationId_userId: { organizationId: owner.organizationId, userId: admin.id } },
+      data: { role: "admin" },
+    });
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const other = await person("concurrent-unrelated");
+    const secondLogin = await call(adminActor, "organizations/vault/create", {
+      name: "Second account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const unrelatedLogin = await call(other.actor, "organizations/vault/create", {
+      name: "Unrelated account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const loginId = created.json.id as string;
+    const browserStarted = deferred<void>();
+    const browserFinished = deferred<{ storageState: typeof siteStorage }>();
+    launch.mockImplementationOnce(() => {
+      browserStarted.resolve();
+      return browserFinished.promise;
+    });
+
+    const pending = call(owner.actor, "organizations/vault/signIn", { loginId, ...signInInput });
+    await browserStarted.promise;
+    const callsBefore = launch.mock.calls.length;
+    try {
+      const refused = await call(adminActor, "organizations/vault/signIn", {
+        loginId: secondLogin.json.id,
+        ...signInInput,
+      });
+      expect(refused.status).toBe(429);
+      expect(launch).toHaveBeenCalledTimes(callsBefore);
+      const independent = await call(other.actor, "organizations/vault/signIn", {
+        loginId: unrelatedLogin.json.id,
+        ...signInInput,
+      });
+      expect(independent.status).toBe(200);
+    } finally {
+      browserFinished.resolve({ storageState: siteStorage });
+      await pending;
+    }
+    expect((await pending).status).toBe(200);
+    const retried = await call(adminActor, "organizations/vault/signIn", {
+      loginId: secondLogin.json.id,
+      ...signInInput,
+    });
+    expect(retried.status).toBe(200);
+  });
+
+  it("keeps admission until a cancelled launch finishes cleanup", async () => {
+    const owner = await person("cancelled-sign-in");
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const input = { loginId: created.json.id, ...signInInput };
+    const started = deferred<AbortSignal>();
+    const cleanedUp = deferred<void>();
+    launch.mockImplementationOnce(async (_request, signal) => {
+      started.resolve(signal!);
+      await cleanedUp.promise;
+      signal!.throwIfAborted();
+      return { storageState: siteStorage };
+    });
+    const request = new AbortController();
+    const pending = Promise.allSettled([
+      call(owner.actor, "organizations/vault/signIn", input, request.signal),
+    ]);
+    const signal = await started.promise;
+    try {
+      request.abort();
+      await vi.waitFor(() => expect(signal.aborted).toBe(true));
+      expect((await call(owner.actor, "organizations/vault/signIn", input)).status).toBe(429);
+    } finally {
+      cleanedUp.resolve();
+      await pending;
+    }
+    await vi.waitFor(async () => {
+      const rows = await system.$queryRaw<unknown[]>`
+        SELECT 1 FROM leases WHERE key = ${`organization-login-sign-in:${owner.organizationId}`}
+      `;
+      expect(rows).toHaveLength(0);
+    });
+    expect((await call(owner.actor, "organizations/vault/signIn", input)).status).toBe(200);
+  });
+
+  it("rejects unauthorized sign-ins before invoking the launcher", async () => {
+    const owner = await person("protected-owner");
+    const member = await person("protected-member");
+    const memberActor = await join(owner, member);
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const input = { loginId: created.json.id, ...signInInput };
+    const previousCalls = launch.mock.calls.length;
+    expect((await call(memberActor, "organizations/vault/signIn", input)).status).toBe(403);
+    expect((await call(member.actor, "organizations/vault/signIn", input)).status).toBe(404);
+    expect(
+      (
+        await call(owner.actor, "organizations/vault/signIn", {
+          ...input,
+          url: "https://other.example.test",
+        })
+      ).status,
+    ).toBe(400);
+    expect(launch.mock.calls).toHaveLength(previousCalls);
+  });
+
+  it("rejects saving a sign-in after the admin loses permission", async () => {
+    const owner = await person("sign-in-demoter");
+    const admin = await person("sign-in-demoted");
+    const actor = await join(owner, admin);
+    const where = {
+      organizationId_userId: { organizationId: owner.organizationId, userId: admin.id },
+    };
+    await system.member.update({ where, data: { role: "admin" } });
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    const loginId = created.json.id as string;
+    const browserStarted = deferred<void>();
+    const browserFinished = deferred<{ storageState: typeof siteStorage }>();
+    launch.mockImplementationOnce(() => {
+      browserStarted.resolve();
+      return browserFinished.promise;
+    });
+
+    const pending = call(actor, "organizations/vault/signIn", { loginId, ...signInInput });
+    await browserStarted.promise;
+    try {
+      await system.$transaction(async (tx) => {
+        await lockOrganizationMembers(tx, owner.organizationId);
+        await tx.member.update({ where, data: { role: "member" } });
+      });
+    } finally {
+      browserFinished.resolve({ storageState: siteStorage });
+    }
+    expect((await pending).status).toBe(403);
+    expect(
+      await system.organizationLogin.findUniqueOrThrow({ where: { id: loginId } }),
+    ).toMatchObject({ sessionCipher: null, sessionVersion: 0 });
+  });
+
+  it("rechecks vault write authorization after a concurrent demotion", async () => {
+    const owner = await person("vault-demoter");
+    const admin = await person("vault-demoted");
+    const actor = await join(owner, admin);
+    const where = {
+      organizationId_userId: { organizationId: owner.organizationId, userId: admin.id },
+    };
+    await system.member.update({ where, data: { role: "admin" } });
+
+    const held = deferred<number>();
+    const release = deferred<void>();
+    const demotion = system.$transaction(async (tx) => {
+      await lockOrganizationMembers(tx, owner.organizationId);
+      const [backend] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      held.resolve(backend!.pid);
+      await release.promise;
+      await tx.member.update({ where, data: { role: "member" } });
+    });
+    const pid = await Promise.race([held.promise, demotion.then(() => 0)]);
+    const create = call(actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [],
+    });
+    try {
+      await vi.waitFor(async () => {
+        const [row] = await system.$queryRaw<{ waiting: boolean }[]>`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND ${pid}::int = ANY(pg_blocking_pids(pid))
+          ) AS waiting
+        `;
+        expect(row?.waiting).toBe(true);
+      });
+    } finally {
+      release.resolve();
+      await demotion;
+    }
+    expect((await create).status).toBe(403);
+  });
+
+  it("drops an archived grant from a stale selection and rejects granting it again", async () => {
+    const owner = await person("archived-grant-owner");
+    const bot = await system.bot.create({
+      data: { spaceId: owner.actor.spaceId, userId: owner.id, name: "Test", color: "blue" },
+    });
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [bot.id],
+    });
+    expect(created.status).toBe(200);
+    await system.bot.update({ where: { id: bot.id }, data: { archivedAt: new Date() } });
+    const list = await call(owner.actor, "organizations/vault/list", undefined);
+    expect(list.json).toEqual([expect.objectContaining({ id: created.json.id, botIds: [] })]);
+    const replace = () =>
+      call(owner.actor, "organizations/vault/setAgents", {
+        loginId: created.json.id,
+        botIds: [bot.id],
+      });
+    expect(await replace()).toMatchObject({ status: 200, json: { botIds: [] } });
+    expect((await replace()).status).toBe(400);
+  });
+
+  it("replaces grants and rejects agents from a different organization", async () => {
+    const owner = await person("grant-owner");
+    const outsider = await person("grant-outsider");
+    const agent = (person: Person) =>
+      system.bot.create({
+        data: { spaceId: person.actor.spaceId, userId: person.id, name: "Test", color: "blue" },
+      });
+    const [allowed, foreign] = await Promise.all([agent(owner), agent(outsider)]);
+    const created = await call(owner.actor, "organizations/vault/create", {
+      name: "Example account",
+      origin: "https://example.test",
+      botIds: [allowed.id],
+    });
+    expect(created).toMatchObject({ status: 200, json: { botIds: [allowed.id] } });
+    const loginId = created.json.id as string;
+    const replace = (botIds: string[]) =>
+      call(owner.actor, "organizations/vault/setAgents", { loginId, botIds });
+    expect((await replace([foreign.id])).status).toBe(400);
+    expect(await replace([])).toMatchObject({ status: 200, json: { botIds: [] } });
+  });
+
+  it("emails an invitation the invited address alone can accept, once", async () => {
+    const owner = await person("owner");
+    const invitee = await person("invitee");
+    const stranger = await person("stranger");
+    const organizationId = owner.organizationId;
+
+    const created = await call(owner.actor, "organizations/invitations/create", {
+      organizationId,
+      email: invitee.email.toUpperCase(),
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.emailed).toBe(true);
+    const url = new URL(created.json.url as string);
+    expect(url.origin).toBe(webOrigin);
+    expect(url.pathname).toMatch(/^\/join\/[0-9a-f-]{36}$/);
+    const invitationId = url.pathname.split("/").at(-1)!;
+    expect(sent.at(-1)?.to).toBe(invitee.email);
+    expect(sent.at(-1)?.text).toContain(url.toString());
+    await expect(
+      system.invitation.findUniqueOrThrow({ where: { id: invitationId } }),
+    ).resolves.toMatchObject({ email: invitee.email, status: "pending", role: "member" });
+
+    // Inviting the same address again sends a new link and retires the old one.
+    const sentBefore = sent.length;
+    const again = await call(owner.actor, "organizations/invitations/create", {
+      organizationId,
+      email: invitee.email,
+    });
+    expect(again.json).toMatchObject({ emailed: true });
+    expect(again.json.url).not.toBe(created.json.url);
+    expect(
+      (await call(invitee.actor, "organizations/invitations/preview", { invitationId })).status,
+    ).toBe(404);
+    // A third email is the day's last; after that the link comes back unsent.
+    const third = await call(owner.actor, "organizations/invitations/create", {
+      organizationId,
+      email: invitee.email,
+    });
+    const capped = await call(owner.actor, "organizations/invitations/create", {
+      organizationId,
+      email: invitee.email,
+    });
+    expect(capped.json).toEqual({ url: third.json.url, emailed: false });
+    expect(sent.length).toBe(sentBefore + 2);
+    // Each email is on record, and only a keyed hash names the address.
+    const records = await system.securityEvent.findMany({
+      where: { type: "organization.invitation.sent", userId: owner.id },
+      select: { metadata: true },
+    });
+    expect(records).toHaveLength(3);
+    expect(JSON.stringify(records)).not.toContain(invitee.email);
+    const latest = new URL(third.json.url as string).pathname.split("/").at(-1)!;
+    // Cancelling does not reset the count either, and another organization's invitations count
+    // too; past the limit the inviter still gets a link to share, unsent.
+    const other = `other-${invitee.email}`;
+    for (let count = 0; count < 3; count += 1) await invite(owner, organizationId, other);
+    const pendingOther = await system.invitation.findFirstOrThrow({
+      where: { organizationId, email: other, status: "pending" },
+    });
+    await call(owner.actor, "organizations/invitations/cancel", {
+      organizationId,
+      invitationId: pendingOther.id,
+    });
+    const elsewhere = await person("elsewhere");
+    for (const inviter of [owner, elsewhere]) {
+      const unsent = await call(inviter.actor, "organizations/invitations/create", {
+        organizationId: inviter.organizationId,
+        email: other,
+      });
+      expect(unsent.status).toBe(200);
+      expect(unsent.json.emailed).toBe(false);
+    }
+    expect(sent.filter((message) => message.to === other)).toHaveLength(3);
+
+    // Someone else holding the link learns nothing and cannot join.
+    for (const path of ["preview", "accept"]) {
+      const refused = await call(stranger.actor, `organizations/invitations/${path}`, {
+        invitationId: latest,
+      });
+      expect(refused.status).toBe(403);
+      expect(JSON.stringify(refused.json)).not.toContain(invitee.email);
+    }
+
+    const preview = await call(invitee.actor, "organizations/invitations/preview", {
+      invitationId: latest,
+    });
+    expect(preview.json).toEqual({ organizationName: "Personal", inviterName: "owner" });
+
+    const accepted = await call(invitee.actor, "organizations/invitations/accept", {
+      invitationId: latest,
+    });
+    expect(accepted.status).toBe(200);
+    const ownSpaceId = accepted.json.spaceId as string;
+    expect(syncSeats).toHaveBeenCalledWith(organizationId);
+    await expect(role(organizationId, invitee.id)).resolves.toEqual({ role: "member" });
+    // They see none of the owner's Spaces, only one of their own.
+    const memberships = await system.spaceMember.findMany({
+      where: { organizationId, userId: invitee.id },
+      select: { spaceId: true, role: true, space: { select: { isDefault: true } } },
+    });
+    expect(memberships).toEqual([
+      { spaceId: ownSpaceId, role: "owner", space: { isDefault: false } },
+    ]);
+
+    expect(
+      (await call(invitee.actor, "organizations/invitations/accept", { invitationId: latest }))
+        .status,
+    ).toBe(404);
+    const list = await call(invitee.actor, "organizations/list", {});
+    expect(list.json.organizations).toContainEqual(
+      expect.objectContaining({
+        id: organizationId,
+        defaultSpaceId: ownSpaceId,
+        spaceIds: [ownSpaceId],
+        role: "member",
+        canManage: false,
+        memberCount: 2,
+      }),
+    );
+    const actions = await system.auditEvent.findMany({
+      where: { organizationId },
+      select: { action: true },
+    });
+    expect(actions.map((event) => event.action)).toEqual(
+      expect.arrayContaining(["organization.invitation.created", "organization.member.joined"]),
+    );
+  });
+
+  it("refuses expired, cancelled and unverified acceptances", async () => {
+    const owner = await person("owner");
+    const late = await person("late");
+    const cancelled = await person("cancelled");
+    const unverified = await person("unverified", { verified: false });
+
+    const expired = await invite(owner, owner.organizationId, late.email);
+    await system.invitation.update({
+      where: { id: expired },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+    expect(
+      (await call(late.actor, "organizations/invitations/accept", { invitationId: expired }))
+        .status,
+    ).toBe(404);
+
+    const withdrawn = await invite(owner, owner.organizationId, cancelled.email);
+    expect(
+      (
+        await call(owner.actor, "organizations/invitations/cancel", {
+          organizationId: owner.organizationId,
+          invitationId: withdrawn,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await call(cancelled.actor, "organizations/invitations/accept", { invitationId: withdrawn }))
+        .status,
+    ).toBe(404);
+
+    const unproven = await invite(owner, owner.organizationId, unverified.email);
+    expect(
+      (await call(unverified.actor, "organizations/invitations/accept", { invitationId: unproven }))
+        .status,
+    ).toBe(403);
+    await expect(role(owner.organizationId, unverified.id)).resolves.toBeNull();
+    // An unverified account sends no invitation email; its link is shared by hand.
+    const sentBefore = sent.length;
+    const unsentInvite = await call(unverified.actor, "organizations/invitations/create", {
+      organizationId: unverified.organizationId,
+      email: cancelled.email,
+    });
+    expect(unsentInvite.status).toBe(200);
+    expect(unsentInvite.json.emailed).toBe(false);
+    expect(sent.length).toBe(sentBefore);
+
+    // A server that sends no email verifies nobody, so the link sent to the address is the proof.
+    await expect(
+      acceptOrganizationInvitation(system, {
+        invitationId: unproven,
+        userId: unverified.id,
+        requireVerifiedEmail: false,
+      }),
+    ).resolves.toMatchObject({ organizationId: owner.organizationId });
+    await expect(role(owner.organizationId, unverified.id)).resolves.toEqual({ role: "member" });
+
+    // Nor does an account while it is being deleted.
+    const leaving = await person("leaving");
+    const leavingJoin = await invite(owner, owner.organizationId, leaving.email);
+    await system.lease.create({
+      data: {
+        key: `account-deletion:${leaving.id}`,
+        fence: 1n,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    expect(
+      (await call(leaving.actor, "organizations/invitations/accept", { invitationId: leavingJoin }))
+        .status,
+    ).toBe(409);
+    await expect(role(owner.organizationId, leaving.id)).resolves.toBeNull();
+    await system.lease.delete({ where: { key: `account-deletion:${leaving.id}` } });
+
+    // Once the owner's account deletion claims the organization, nobody joins it.
+    const joiner = await person("joiner");
+    const claimedJoin = await invite(owner, owner.organizationId, joiner.email);
+    await system.space.update({ where: { id: owner.id }, data: { deletingAt: new Date() } });
+    expect(
+      (await call(joiner.actor, "organizations/invitations/accept", { invitationId: claimedJoin }))
+        .status,
+    ).toBe(404);
+    await expect(role(owner.organizationId, joiner.id)).resolves.toBeNull();
+  });
+
+  it("lets only the owner and admins manage members, and never the owner", async () => {
+    const owner = await person("owner");
+    const admin = await person("admin");
+    const member = await person("member");
+    const outsider = await person("outsider");
+    const organizationId = owner.organizationId;
+    const adminActor = await join(owner, admin);
+    const memberActor = await join(owner, member);
+
+    // A member sees the list but cannot change it or see invitations.
+    const seen = await call(memberActor, "organizations/members/list", { organizationId });
+    expect(seen.json).toMatchObject({ canManage: false, invitations: [] });
+    expect((seen.json.members as Array<{ role: string }>).map((each) => each.role)).toEqual([
+      "owner",
+      "member",
+      "member",
+    ]);
+    expect(
+      (
+        await call(memberActor, "organizations/invitations/create", {
+          organizationId,
+          email: outsider.email,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call(memberActor, "organizations/members/setRole", {
+          organizationId,
+          userId: admin.id,
+          role: "admin",
+        })
+      ).status,
+    ).toBe(403);
+    // Someone outside it is told it does not exist.
+    expect(
+      (await call(outsider.actor, "organizations/members/list", { organizationId })).status,
+    ).toBe(404);
+
+    expect(
+      (
+        await call(owner.actor, "organizations/members/setRole", {
+          organizationId,
+          userId: admin.id,
+          role: "admin",
+        })
+      ).status,
+    ).toBe(200);
+    await expect(role(organizationId, admin.id)).resolves.toEqual({ role: "admin" });
+
+    // Nobody makes another owner, demotes or removes the owner.
+    expect(
+      (
+        await call(owner.actor, "organizations/members/setRole", {
+          organizationId,
+          userId: admin.id,
+          role: "owner",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(adminActor, "organizations/members/setRole", {
+          organizationId,
+          userId: owner.id,
+          role: "member",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await call(adminActor, "organizations/members/remove", { organizationId, userId: owner.id }))
+        .status,
+    ).toBe(400);
+    await expect(role(organizationId, owner.id)).resolves.toEqual({ role: "owner" });
+
+    // An admin invites; an existing member cannot be invited again.
+    expect(
+      (
+        await call(adminActor, "organizations/invitations/create", {
+          organizationId,
+          email: outsider.email,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await call(adminActor, "organizations/invitations/create", {
+          organizationId,
+          email: member.email,
+        })
+      ).status,
+    ).toBe(409);
+    const managed = await call(adminActor, "organizations/members/list", { organizationId });
+    expect(managed.json).toMatchObject({
+      canManage: true,
+      invitations: [{ email: outsider.email }],
+    });
+
+    // Once the admin can no longer invite, what they sent stops working.
+    expect(
+      (
+        await call(owner.actor, "organizations/members/setRole", {
+          organizationId,
+          userId: admin.id,
+          role: "member",
+        })
+      ).status,
+    ).toBe(200);
+    await expect(
+      system.invitation.count({
+        where: { organizationId, inviterId: admin.id, status: "pending" },
+      }),
+    ).resolves.toBe(0);
+
+    // The owner of an organization others belong to cannot delete their account yet.
+    await expect(assertNoOwnedOrganizationWithMembers(system, owner.id)).rejects.toBeInstanceOf(
+      OwnedOrganizationHasMembersError,
+    );
+    await expect(assertNoOwnedOrganizationWithMembers(system, member.id)).resolves.toBeUndefined();
+  });
+
+  it("adds members to a Space from the organization and hands a removed member's Spaces on", async () => {
+    const owner = await person("owner");
+    const member = await person("Alex Member");
+    const outsider = await person("outsider");
+    const organizationId = owner.organizationId;
+    const memberActor = await join(owner, member);
+    const ownSpaceId = memberActor.spaceId;
+    const team = await sharedSpace(owner, "Team");
+    const ownerInTeam = { ...owner.actor, spaceId: team };
+
+    const before = await call(ownerInTeam, "spaces/members/list", { spaceId: team });
+    expect(before.json.addable).toEqual([
+      { userId: member.id, name: "Alex Member", email: member.email, image: null },
+    ]);
+    // Only people in the organization, and only by the Space's owner.
+    expect(
+      (await call(ownerInTeam, "spaces/members/add", { spaceId: team, userId: outsider.id }))
+        .status,
+    ).toBe(404);
+    expect(
+      (await call(memberActor, "spaces/members/add", { spaceId: team, userId: member.id })).status,
+    ).toBe(404);
+    expect(
+      (await call(ownerInTeam, "spaces/members/add", { spaceId: team, userId: member.id })).status,
+    ).toBe(200);
+    await expect(
+      system.spaceMember.findUnique({
+        where: { spaceId_userId: { spaceId: team, userId: member.id } },
+      }),
+    ).resolves.toMatchObject({ role: "member" });
+
+    const bot = await system.bot.create({
+      data: { spaceId: ownSpaceId, userId: member.id, name: "Notes", color: "test" },
+    });
+
+    expect(
+      (
+        await call(owner.actor, "organizations/members/remove", {
+          organizationId,
+          userId: member.id,
+        })
+      ).status,
+    ).toBe(200);
+    await expect(role(organizationId, member.id)).resolves.toBeNull();
+    await expect(
+      system.spaceMember.count({ where: { organizationId, userId: member.id } }),
+    ).resolves.toBe(0);
+    // Their own Space stays with the organization, named after them, for whoever removed them.
+    await expect(
+      system.space.findUniqueOrThrow({ where: { id: ownSpaceId }, select: { name: true } }),
+    ).resolves.toEqual({ name: "Alex Member" });
+    await expect(
+      system.spaceMember.findUnique({
+        where: { spaceId_userId: { spaceId: ownSpaceId, userId: owner.id } },
+      }),
+    ).resolves.toMatchObject({ role: "owner" });
+    await expect(
+      system.bot.findUniqueOrThrow({ where: { id: bot.id }, select: { userId: true } }),
+    ).resolves.toEqual({ userId: owner.id });
+    expect(syncSeats).toHaveBeenCalledWith(organizationId);
+    // Whoever took over one of their Spaces is told, like everyone left in each.
+    for (const spaceId of [ownSpaceId, team])
+      expect(publishRosterChange).toHaveBeenCalledWith({ spaceIds: [spaceId] });
+    expect((await call(memberActor, "organizations/members/list", { organizationId })).status).toBe(
+      404,
+    );
+  });
+
+  it("invites someone from outside into one Space as a guest, marked for everyone there", async () => {
+    const owner = await person("owner");
+    const colleague = await person("colleague");
+    const outsider = await person("outsider");
+    const organizationId = owner.organizationId;
+    const colleagueActor = await join(owner, colleague);
+    const clients = await sharedSpace(owner, "Clients");
+    const ownerIn = { ...owner.actor, spaceId: clients };
+    expect(
+      (await call(ownerIn, "spaces/members/add", { spaceId: clients, userId: colleague.id }))
+        .status,
+    ).toBe(200);
+    const colleagueIn = { ...colleagueActor, spaceId: clients };
+    const spaceOf = async (actor: Actor, spaceId: string) => {
+      const listed = await call(actor, "spaces/list", {});
+      const spaces = listed.json.spaces as Array<{ id: string; hasGuests?: boolean }>;
+      return spaces.find((space) => space.id === spaceId);
+    };
+    await expect(spaceOf(ownerIn, clients)).resolves.toMatchObject({ hasGuests: false });
+    await expect(call(ownerIn, "spaces/members/list", { spaceId: clients })).resolves.toMatchObject(
+      { json: { organizationName: "Personal" } },
+    );
+
+    // Only the Space's owner invites, whoever they invite.
+    expect(
+      (
+        await call(colleagueIn, "spaces/invites/create", {
+          spaceId: clients,
+          email: outsider.email,
+        })
+      ).status,
+    ).toBe(403);
+    const before = sent.length;
+    const created = await call(ownerIn, "spaces/invites/create", {
+      spaceId: clients,
+      email: outsider.email.toUpperCase(),
+    });
+    expect(created).toMatchObject({ status: 200, json: { emailed: true } });
+    const url = created.json.url as string;
+    expect(sent.slice(before)).toHaveLength(1);
+    const message = sent.at(-1)!;
+    expect(message.to).toBe(outsider.email);
+    expect(message.subject).toBe("owner invited you to Clients on Legiara");
+    expect(message.text).toContain(url);
+    // Anyone holding the link may join, so the email asks for no particular address.
+    expect(message.text).not.toContain("Sign in with this email address");
+    // The email counts toward the address's daily limit with organization invitations, named
+    // only by a keyed hash.
+    const records = await system.securityEvent.findMany({
+      where: { type: "organization.invitation.sent", userId: owner.id },
+      select: { metadata: true },
+    });
+    expect(records.map((record) => record.metadata)).toContainEqual({
+      spaceId: clients,
+      recipient: expect.any(String),
+    });
+    expect(JSON.stringify(records)).not.toContain(outsider.email);
+
+    const token = new URL(url).pathname.split("/").at(-1)!;
+    expect((await call(outsider.actor, "spaces/invites/accept", { token })).status).toBe(200);
+    await expect(role(organizationId, outsider.id)).resolves.toEqual({ role: "guest" });
+    const outsiderIn = { ...outsider.actor, spaceId: clients };
+
+    // Everyone in the Space sees that it includes someone from outside, and who.
+    for (const actor of [ownerIn, colleagueIn, outsiderIn])
+      await expect(spaceOf(actor, clients)).resolves.toMatchObject({ hasGuests: true });
+    await expect(spaceOf(ownerIn, owner.organizationId)).resolves.toMatchObject({
+      hasGuests: false,
+    });
+    const listed = await call(colleagueIn, "spaces/members/list", { spaceId: clients });
+    expect(listed.json.members).toEqual([
+      expect.objectContaining({ userId: owner.id, role: "owner", guest: false }),
+      expect.objectContaining({ userId: colleague.id, guest: false }),
+      expect.objectContaining({ userId: outsider.id, guest: true }),
+    ]);
+
+    // A guest sees this Space only: not the organization's people, nor any way to add them.
+    expect((await call(outsiderIn, "organizations/members/list", { organizationId })).status).toBe(
+      404,
+    );
+    const organizationList = await call(outsiderIn, "organizations/list", {});
+    expect(JSON.stringify(organizationList.json)).not.toContain(organizationId);
+    expect(
+      (
+        await call(outsiderIn, "spaces/invites/create", {
+          spaceId: clients,
+          email: "x@example.test",
+        })
+      ).status,
+    ).toBe(403);
+
+    // Past the address's daily limit the owner still gets a link, to share by hand.
+    for (const emailed of [true, true, true, false]) {
+      const again = await call(ownerIn, "spaces/invites/create", {
+        spaceId: clients,
+        email: "later@example.test",
+      });
+      expect(again).toMatchObject({ status: 200, json: { emailed } });
+    }
+  });
+
+  it("hands no Space to a remover who has stopped managing the organization", async () => {
+    const owner = await person("owner");
+    const admin = await person("admin");
+    const member = await person("member");
+    const organizationId = owner.organizationId;
+    await join(owner, admin);
+    await system.member.update({
+      where: { organizationId_userId: { organizationId, userId: admin.id } },
+      data: { role: "admin" },
+    });
+    const { spaceId: ownSpaceId } = await join(owner, member);
+
+    await revokeOrganizationMember(system, {
+      organizationId,
+      userId: admin.id,
+      memberUserId: member.id,
+    });
+    // Demoted before their Spaces change hands.
+    await system.member.update({
+      where: { organizationId_userId: { organizationId, userId: admin.id } },
+      data: { role: "member" },
+    });
+    await expect(
+      leaveOrganizationSpaces(
+        prisma,
+        { organizationId, userId: member.id, removedBy: admin.id },
+        async () => undefined,
+      ),
+    ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    await expect(
+      system.spaceMember.findMany({ where: { spaceId: ownSpaceId }, select: { userId: true } }),
+    ).resolves.toEqual([{ userId: member.id }]);
+    // Still listed, so the removal can be finished.
+    const listed = await call(owner.actor, "organizations/members/list", { organizationId });
+    expect(listed.json.members).toContainEqual(
+      expect.objectContaining({ userId: member.id, manageable: true, roleChangeable: false }),
+    );
+
+    // The owner finishes the removal and keeps the Space.
+    expect(
+      (
+        await call(owner.actor, "organizations/members/remove", {
+          organizationId,
+          userId: member.id,
+        })
+      ).status,
+    ).toBe(200);
+    await expect(
+      system.spaceMember.findMany({
+        where: { spaceId: ownSpaceId },
+        select: { userId: true, role: true },
+      }),
+    ).resolves.toEqual([{ userId: owner.id, role: "owner" }]);
+  });
+
+  it("revokes a member before their Spaces change hands, so they cannot outrun the removal", async () => {
+    const owner = await person("owner");
+    const member = await person("member");
+    const organizationId = owner.organizationId;
+    const memberActor = await join(owner, member);
+
+    // A link they made to their own Space before the removal.
+    const saved = await call(memberActor, "spaces/invites/create", {
+      spaceId: memberActor.spaceId,
+    });
+    expect(saved.status).toBe(200);
+    const savedToken = new URL(saved.json.url as string).pathname.split("/").at(-1)!;
+    await revokeOrganizationMember(system, {
+      organizationId,
+      userId: owner.id,
+      memberUserId: member.id,
+    });
+    // Mid-removal they make no new links.
+    expect(
+      (await call(memberActor, "spaces/invites/create", { spaceId: memberActor.spaceId })).status,
+    ).toBe(403);
+    // Mid-removal they are a guest: a new Space goes to their own organization, and nobody can
+    // add them to another of this one's.
+    const created = await call(memberActor, "spaces/create", { name: "Escape" });
+    expect(created.status).toBe(200);
+    await expect(
+      system.space.findUniqueOrThrow({
+        where: { id: created.json.id as string },
+        select: { organizationId: true },
+      }),
+    ).resolves.toEqual({ organizationId: member.organizationId });
+    const team = await sharedSpace(owner, "Team");
+    expect(
+      (
+        await call({ ...owner.actor, spaceId: team }, "spaces/members/add", {
+          spaceId: team,
+          userId: member.id,
+        })
+      ).status,
+    ).toBe(404);
+    // Nor, owning a Space there, do they see or add the organization's people.
+    const ownSpaceId = memberActor.spaceId;
+    const ownList = await call(memberActor, "spaces/members/list", { spaceId: ownSpaceId });
+    expect(ownList.json.addable).toEqual([]);
+    expect(
+      (await call(memberActor, "spaces/members/add", { spaceId: ownSpaceId, userId: owner.id }))
+        .status,
+    ).toBe(403);
+    const list = await call(memberActor, "organizations/list", {});
+    expect(
+      (list.json.organizations as Array<{ id: string }>).map((organization) => organization.id),
+    ).not.toContain(organizationId);
+
+    // Rejoining before the removal finishes stops it: they keep their Spaces.
+    await system.member.update({
+      where: { organizationId_userId: { organizationId, userId: member.id } },
+      data: { role: "member" },
+    });
+    await expect(
+      leaveOrganizationSpaces(
+        system,
+        { organizationId, userId: member.id, removedBy: owner.id },
+        async () => undefined,
+      ),
+    ).resolves.toEqual([]);
+    await system.member.update({
+      where: { organizationId_userId: { organizationId, userId: member.id } },
+      data: { role: "guest" },
+    });
+
+    // Asking again finishes the removal.
+    expect(
+      (
+        await call(owner.actor, "organizations/members/remove", {
+          organizationId,
+          userId: member.id,
+        })
+      ).status,
+    ).toBe(200);
+    // The link they saved no longer brings them back into the Space that was theirs.
+    expect((await call(memberActor, "spaces/invites/accept", { token: savedToken })).status).toBe(
+      404,
+    );
+    await expect(role(organizationId, member.id)).resolves.toBeNull();
+    await expect(
+      system.spaceMember.count({ where: { organizationId, userId: member.id } }),
+    ).resolves.toBe(0);
+  });
+
+  it("signals each member, and only them, after every change to the members", async () => {
+    const owner = await person("owner");
+    const alice = await person("alice");
+    const bob = await person("bob");
+    const organizationId = owner.organizationId;
+    const topic = (who: Person) => `organization-changes:${who.id}`;
+    const signalled = async (action: () => Promise<unknown>, expected: Person[]) => {
+      organizationSignals.length = 0;
+      await action();
+      await vi.waitFor(() =>
+        expect([...new Set(organizationSignals)].sort()).toEqual(expected.map(topic).sort()),
+      );
+    };
+
+    // Exactly the members hear each change: never the invitee, nor anyone removed earlier.
+    // Accepting signals the member who joined as well as the ones already there.
+    await signalled(() => join(owner, alice), [owner, alice]);
+    let invitationId = "";
+    await signalled(async () => {
+      invitationId = await invite(owner, organizationId, bob.email);
+    }, [owner, alice]);
+    await signalled(
+      () =>
+        call(owner.actor, "organizations/members/setRole", {
+          organizationId,
+          userId: alice.id,
+          role: "admin",
+        }),
+      [owner, alice],
+    );
+    // Someone removed hears it too, so their own list drops the organization.
+    await signalled(
+      () => call(owner.actor, "organizations/members/remove", { organizationId, userId: alice.id }),
+      [owner, alice],
+    );
+    await signalled(
+      () => call(owner.actor, "organizations/invitations/cancel", { organizationId, invitationId }),
+      [owner],
+    );
+  });
+});

@@ -3,6 +3,7 @@ import type {
   MemoryCommitRequest,
   MemoryExportRequest,
   MemoryReadRequest,
+  MemoryRemoveRequest,
   MemoryRevision,
   MemorySearchRequest,
   MemorySearchResult,
@@ -10,9 +11,11 @@ import type {
   MemoryStore,
   PortableFile,
 } from "@rakazo/adapter-kit";
-import { MEMORY_REVISION_CONFLICT_ERROR } from "@rakazo/adapter-kit";
-import { Prisma, type PrismaClient, withTransactionRetry } from "@rakazo/db";
+import { MemoryRevisionConflictError } from "@rakazo/adapter-kit";
+import type { PrismaClient } from "@rakazo/db";
+import { Prisma, withTransactionRetry } from "@rakazo/db";
 
+/** Memory is the Space's: every member's runs read and write the same documents. */
 export class MarkdownMemoryStore implements MemoryStore {
   constructor(private readonly prisma: PrismaClient) {}
 
@@ -29,7 +32,6 @@ export class MarkdownMemoryStore implements MemoryStore {
     const documents = await this.prisma.memoryDocument.findMany({
       where: {
         spaceId: context.spaceId,
-        ...ownerFilter(request.scope, context),
         scope: request.scope,
         ...(request.botId ? { botId: request.botId } : {}),
         ...(request.path ? { path: request.path } : {}),
@@ -54,9 +56,7 @@ export class MarkdownMemoryStore implements MemoryStore {
     const documents = await this.prisma.memoryDocument.findMany({
       where: {
         spaceId: context.spaceId,
-        ...(request.scope === "all"
-          ? { OR: [{ scope: { not: "user" } }, { scope: "user", userId: context.userId }] }
-          : { scope: request.scope, ...ownerFilter(request.scope, context) }),
+        ...(request.scope === "all" ? {} : { scope: request.scope }),
         ...(request.botId ? { botId: request.botId } : {}),
       },
     });
@@ -79,7 +79,6 @@ export class MarkdownMemoryStore implements MemoryStore {
           const existing = await tx.memoryDocument.findFirst({
             where: {
               spaceId: context.spaceId,
-              ...ownerFilter(request.scope, context),
               scope: request.scope,
               botId: request.botId ?? null,
               path: request.path,
@@ -87,7 +86,7 @@ export class MarkdownMemoryStore implements MemoryStore {
           });
           if (request.expectedRevision !== undefined) {
             const live = existing?.revision ?? 0;
-            if (live !== request.expectedRevision) throw new Error(MEMORY_REVISION_CONFLICT_ERROR);
+            if (live !== request.expectedRevision) throw new MemoryRevisionConflictError();
           }
           const doc = existing
             ? await tx.memoryDocument.update({
@@ -118,6 +117,23 @@ export class MarkdownMemoryStore implements MemoryStore {
         { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       ),
     );
+  }
+
+  async remove(
+    request: MemoryRemoveRequest,
+    context: AdapterContext,
+  ): Promise<{ removed: boolean }> {
+    // Revisions cascade with the document row.
+    const { count } = await this.prisma.memoryDocument.deleteMany({
+      where: {
+        ...(request.id ? { id: request.id } : {}),
+        spaceId: context.spaceId,
+        scope: request.scope,
+        botId: request.botId ?? null,
+        path: request.path,
+      },
+    });
+    return { removed: count > 0 };
   }
 
   async *exportMarkdown(
@@ -151,11 +167,6 @@ export class MarkdownMemoryStore implements MemoryStore {
     if (!last) throw new Error("No memory files to import");
     return last;
   }
-}
-
-/** Only "user" memory is personal; bot and Space memory is shared by every member. */
-function ownerFilter(scope: string, context: AdapterContext): { userId?: string } {
-  return scope === "user" ? { userId: context.userId } : {};
 }
 
 function snippet(content: string, q: string): string {

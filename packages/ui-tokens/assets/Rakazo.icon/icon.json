@@ -2,29 +2,11 @@
   "fill": "system-dark",
   "groups": [
     {
-      "layers": [
-        {
-          "glass": false,
-          "image-name": "brand-icon.png",
-          "name": "brand-icon"
-        }
-      ],
-      "position": {
-        "scale": 1,
-        "translation-in-points": [0, 0]
-      },
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.5
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.5
-      }
+      "layers": [{ "glass": false, "image-name": "brand-icon.png", "name": "brand-icon" }],
+      "position": { "scale": 1, "translation-in-points": [0, 0] },
+      "shadow": { "kind": "neutral", "opacity": 0.5 },
+      "translucency": { "enabled": true, "value": 0.5 }
     }
   ],
-  "supported-platforms": {
-    "circles": ["watchOS"],
-    "squares": "shared"
-  }
+  "supported-platforms": { "circles": ["watchOS"], "squares": "shared" }
 }

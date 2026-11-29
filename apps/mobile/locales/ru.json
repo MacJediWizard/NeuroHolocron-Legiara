@@ -1,0 +1,11 @@
+{
+  "ios": {
+    "NSCameraUsageDescription": "Legiara использует камеру, чтобы вы могли прикреплять фото к сообщению для бота.",
+    "NSPhotoLibraryUsageDescription": "Legiara использует медиатеку, чтобы вы могли прикреплять изображения к сообщению для бота.",
+    "NSPhotoLibraryAddUsageDescription": "Legiara сохраняет в медиатеку фото и видео, которые вы скачиваете из артефактов.",
+    "NSLocalNetworkUsageDescription": "Legiara подключается к собственному серверу Legiara в вашей локальной сети.",
+    "NSMicrophoneUsageDescription": "Legiara использует микрофон для голосовых звонков с вашими ботами.",
+    "NSSpeechRecognitionUsageDescription": "Legiara превращает вашу речь в сообщения во время голосовых звонков.",
+    "NSFaceIDUsageDescription": "Разрешите Legiara использовать Face ID."
+  }
+}

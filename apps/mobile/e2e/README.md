@@ -2,12 +2,12 @@
 
 This opt-in [Maestro](https://maestro.mobile.dev/) flow exercises sign-in, bot creation,
 thread messaging, and computer takeover/release on a real Android emulator or iOS simulator. It
-expects a running Rakazo stack and deliberately stays out of ordinary pull-request CI.
+expects a running Legiara stack and deliberately stays out of ordinary pull-request CI.
 
 ## Prerequisites
 
 1. Install the Maestro CLI and start an Android emulator or iOS simulator.
-2. Start Rakazo's database, API, worker, and sandbox supervisor. The computer portion requires a
+2. Start Legiara's database, API, worker, and sandbox supervisor. The computer portion requires a
    working sandbox provider (the normal local Docker provider is sufficient).
 3. Create a disposable test account through the mobile or web sign-up screen. Never use a
    production account or put credentials in this repository.
@@ -27,12 +27,10 @@ Pass all fixture values at invocation time so credentials never land in source c
 pnpm --filter @rakazo/mobile test:e2e -- \
   -e RAKAZO_E2E_EMAIL=mobile-smoke@example.test \
   -e RAKAZO_E2E_PASSWORD='replace-with-the-disposable-password' \
-  -e RAKAZO_E2E_BOT_NAME=MaestroSmoke-001 \
   -e RAKAZO_E2E_MESSAGE=mobile-smoke-message
 ```
 
-Use a new bot name for each run if the backing database is persistent. `clearState` resets the app's
-local session and endpoint data; it does not delete server-side bots.
+`clearState` resets the app's local session and endpoint data; it does not delete server-side bots.
 
 ## Screenshot catalog
 

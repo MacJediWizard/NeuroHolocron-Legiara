@@ -1,15 +1,14 @@
 name: Self-host setup
 description: Cannot start Legiara, run compose, migrate, or build the sandbox
-title: "[Self-host]: "
 labels:
   - self-host
 body:
   - type: markdown
     attributes:
       value: |
-        For **security vulnerabilities**, email [security@legiara.com](mailto:security@legiara.com). See [SECURITY.md](https://github.com/MacJediWizard/NeuroHolocron-Legiara/blob/main/SECURITY.md).
+        For **security vulnerabilities**, email [security@legiara.com](mailto:security@legiara.com). See [SECURITY.md](https://github.com/macjediwizard/neuroholocron-legiara/blob/main/SECURITY.md).
 
-        Setup steps are in [README.md](https://github.com/MacJediWizard/NeuroHolocron-Legiara/blob/main/README.md). Do not paste `.env` contents or API keys.
+        Setup steps are in [README.md](https://github.com/macjediwizard/neuroholocron-legiara/blob/main/README.md). Do not paste `.env` contents or API keys.
 
   - type: dropdown
     id: step
@@ -43,6 +42,13 @@ body:
     validations:
       required: true
 
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics report
+      description: If the stack starts, paste the output of `docker compose -f docker-compose.images.yml exec api node dist/cli/diagnostics.js`. It contains no secrets.
+      render: markdown
+
   - type: input
     id: version
     attributes:
@@ -75,6 +81,6 @@ body:
     id: node
     attributes:
       label: Node.js version
-      placeholder: v22.x
+      placeholder: v24.x
     validations:
       required: true

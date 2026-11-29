@@ -1,470 +1,145 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
-import type { ClientRequest, IncomingMessage } from "node:http";
-import http from "node:http";
-import https from "node:https";
-import net from "node:net";
 import path from "node:path";
-import tls from "node:tls";
 import { lingui } from "@lingui/vite-plugin";
-import type { DesktopStackProbeResponse } from "@rakazo/contracts";
+import { buildIdAt } from "@rakazo/contracts/client-build";
 import {
-  safeScreenProxyResponseHeaders,
-  stripSensitiveHandshakeHeaders,
-} from "@rakazo/core/node/screen-proxy-response";
+  COMPUTER_SCREEN_PREFIX,
+  COMPUTER_SCREEN_RUNTIME_PATH,
+  contentSecurityPolicyFor,
+} from "@rakazo/contracts/content-security-policy";
 import babel from "@rolldown/plugin-babel";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import type { PreviewServer, ViteDevServer } from "vite";
 import { defineConfig, loadEnv } from "vite";
-import { resolveScreenProxySecret } from "../../packages/core/src/secrets-guard.ts";
+import { wuyingScreenAssets } from "../../packages/adapters/src/providers/computer/wuying/wuying-screen-assets.ts";
+import { wuyingScreenPolicy } from "../../packages/adapters/src/providers/computer/wuying/wuying-screen-policy.ts";
 import { createServiceLogger } from "../../packages/logging/src/env.ts";
-import { collectNovncHtml, MAX_NOVNC_HTML_BYTES } from "./src/novnc-html.js";
+import { apiProxy } from "./server/api-proxy.js";
+import { withInstanceThemeLink } from "./server/instance-theme.js";
 import {
-  resolveNovncTarget,
-  safeProxyHeaders,
-  watchScreenAuthorization,
-} from "./src/screen-proxy.js";
+  attachDesktopStackProbe,
+  attachNovncProxy,
+  attachPreviewMiddleware,
+  sharedPageHeaders,
+  webServerSettings,
+} from "./server/preview-middleware.js";
+import { rakazoPwa } from "./server/pwa-plugin.js";
+import { dedupeTldtsTrie } from "./server/tldts-trie.js";
 
-const webPort = Number(process.env.WEB_PORT ?? 5173);
-const DESKTOP_STACK_PROBE_PATH = "/.well-known/rakazo-desktop-stack";
-const DESKTOP_STACK_TOKEN_HEADER = "x-rakazo-desktop-stack-token";
-const screenLog = createServiceLogger({ service: "rakazo-web" });
-
-function screenPolicy(url: string | undefined) {
-  return url?.startsWith("/novnc/session/control/") ? "control" : "view";
-}
-
-function socketErrorCode(error: unknown) {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "UNKNOWN";
-}
-
-function equalStackToken(expected: string, supplied: string | string[] | undefined) {
-  if (expected === "" || typeof supplied !== "string") return false;
-  const expectedBytes = Buffer.from(expected);
-  const suppliedBytes = Buffer.from(supplied);
-  return (
-    expectedBytes.byteLength === suppliedBytes.byteLength &&
-    timingSafeEqual(expectedBytes, suppliedBytes)
-  );
-}
-
-function attachDesktopStackProbe(
-  server: ViteDevServer | PreviewServer,
-  token: string,
-  imageTag: string,
-) {
-  server.middlewares.use((req, res, next) => {
-    if (req.url?.split("?", 1)[0] !== DESKTOP_STACK_PROBE_PATH) {
-      next();
-      return;
-    }
-    if (!equalStackToken(token, req.headers[DESKTOP_STACK_TOKEN_HEADER])) {
-      res.statusCode = 404;
-      res.end("Not found");
-      return;
-    }
-    const body: DesktopStackProbeResponse = { ok: true, imageTag };
-    res.statusCode = 200;
-    res.setHeader("cache-control", "no-store");
-    res.setHeader("content-type", "application/json; charset=utf-8");
-    res.end(JSON.stringify(body));
-  });
-}
-
-function attachNovncProxy(server: ViteDevServer | PreviewServer, secret: string, api: string) {
-  server.middlewares.use(async (req, res, next) => {
-    if (!req.url?.startsWith("/novnc/")) {
-      next();
-      return;
-    }
-    const connectionId = randomUUID();
-    const bindings = {
-      "screen.connection_id": connectionId,
-      "screen.policy": screenPolicy(req.url),
-    };
-    const target = await resolveNovncTarget(req.url, secret, api, (reason) => {
-      screenLog.warn("screen.proxy.target_rejected", {
-        ...bindings,
-        "screen.transport": "http",
-        reason,
-      });
-    });
-    if (res.destroyed) return;
-    if (!target) {
-      res.statusCode = 403;
-      res.end("Invalid or expired screen capability");
-      return;
-    }
-    const headers = {
-      ...safeProxyHeaders(req.headers),
-      ...(isCreateOSNovncHost(target.hostname) ? { "accept-encoding": "identity" } : {}),
-      host: `${target.hostname}:${target.port}`,
-    };
-    const transport = target.protocol === "https:" ? https : http;
-    let upstream: ClientRequest | undefined;
-    let retries = 0;
-    let retryPending = false;
-    let stopChecking: () => void = () => undefined;
-    const retryable = req.method === "GET";
-    const scheduleRetry = (incoming?: IncomingMessage) => {
-      if (!retryable || retryPending || retries >= 3 || res.destroyed) return false;
-      retryPending = true;
-      retries += 1;
-      const delayMs = 50 * retries;
-      const retry = () => {
-        setTimeout(() => {
-          retryPending = false;
-          if (!res.destroyed) requestUpstream();
-        }, delayMs);
-      };
-      if (incoming && !incoming.destroyed) {
-        incoming.once("close", retry);
-        incoming.destroy();
-      } else {
-        retry();
-      }
-      return true;
-    };
-    let downstreamFinished = false;
-    const finishUnavailable = (reason: string, errorCode?: string) => {
-      if (downstreamFinished || res.destroyed || res.writableEnded) return;
-      downstreamFinished = true;
-      screenLog.warn("screen.proxy.http_failed", {
-        ...bindings,
-        reason,
-        ...(errorCode ? { "error.code": errorCode } : {}),
-      });
-      stopChecking();
-      if (res.headersSent) {
-        res.destroy();
-        return;
-      }
-      res.statusCode = 502;
-      res.end("Screen unavailable");
-    };
-    function requestUpstream() {
-      if (res.destroyed) return;
-      upstream = transport.request(
-        {
-          hostname: target.hostname,
-          port: target.port,
-          path: target.path,
-          method: req.method,
-          headers,
-          ...(target.protocol === "https:" ? { servername: target.hostname } : {}),
-        },
-        (incoming) => {
-          if ((incoming.statusCode ?? 502) >= 500 && scheduleRetry(incoming)) {
-            return;
-          }
-          if ((incoming.statusCode ?? 502) >= 400) {
-            screenLog.warn("screen.proxy.http_upstream_response", {
-              ...bindings,
-              "http.status": incoming.statusCode ?? 502,
-              "screen.retries": retries,
-            });
-          }
-          const responseHeaders = safeScreenProxyResponseHeaders(incoming.headers);
-          if (shouldInjectNovncStorageShim(responseHeaders, target.hostname)) {
-            const declaredLength = Number(incoming.headers["content-length"] ?? 0);
-            if (Number.isFinite(declaredLength) && declaredLength > MAX_NOVNC_HTML_BYTES) {
-              finishUnavailable("html_too_large");
-              incoming.destroy();
-              return;
-            }
-            void collectNovncHtml(incoming, MAX_NOVNC_HTML_BYTES)
-              .then((html) => {
-                if (downstreamFinished || res.destroyed || res.writableEnded) return;
-                downstreamFinished = true;
-                const body = injectNovncStorageShim(html);
-                delete responseHeaders["content-length"];
-                res.writeHead(incoming.statusCode ?? 502, responseHeaders);
-                res.end(body);
-              })
-              .catch(() => {
-                finishUnavailable("html_read_failed");
-              });
-            return;
-          }
-          res.writeHead(incoming.statusCode ?? 502, responseHeaders);
-          incoming.pipe(res);
-        },
-      );
-      upstream.on("error", (error) => {
-        if (
-          retryable &&
-          !downstreamFinished &&
-          !res.headersSent &&
-          !res.destroyed &&
-          (retryPending || scheduleRetry())
-        ) {
-          return;
-        }
-        finishUnavailable("upstream_error", socketErrorCode(error));
-      });
-      if (req.method === "GET" || req.readableEnded) upstream.end();
-      else req.pipe(upstream);
-    }
-    stopChecking = watchScreenAuthorization(
-      async () => Boolean(await resolveNovncTarget(req.url, secret, api)),
-      () => {
-        screenLog.warn("screen.proxy.http_revoked", bindings);
-        upstream?.destroy();
-        res.destroy();
-      },
-    );
-    res.once("close", () => {
-      stopChecking();
-      upstream?.destroy();
-    });
-    requestUpstream();
-  });
-
-  server.httpServer?.on("upgrade", async (req, socket, head) => {
-    if (!req.url?.startsWith("/novnc/")) return;
-    const connectionId = randomUUID();
-    const startedAt = Date.now();
-    const bindings = {
-      "screen.connection_id": connectionId,
-      "screen.policy": screenPolicy(req.url),
-    };
-    const target = await resolveNovncTarget(req.url, secret, api, (reason) => {
-      screenLog.warn("screen.proxy.target_rejected", {
-        ...bindings,
-        "screen.transport": "websocket",
-        reason,
-      });
-    });
-    if (socket.destroyed) return;
-    if (!target) {
-      socket.destroy();
-      return;
-    }
-    const upstream =
-      target.protocol === "https:"
-        ? tls.connect({ port: target.port, host: target.hostname, servername: target.hostname })
-        : net.connect(target.port, target.hostname);
-    let upgraded = false;
-    let closed = false;
-    let closeInitiator: "client" | "upstream" | "revoked" | undefined;
-    const logClose = (side: "client" | "upstream") => {
-      if (closed) return;
-      closed = true;
-      const durationMs = Date.now() - startedAt;
-      const details = {
-        ...bindings,
-        "screen.upgraded": upgraded,
-        "screen.duration_ms": durationMs,
-        "screen.closed_by": closeInitiator ?? side,
-      };
-      if (!upgraded || durationMs < 5_000) screenLog.warn("screen.proxy.websocket_closed", details);
-      else screenLog.info("screen.proxy.websocket_closed", details);
-    };
-    const stopChecking = watchScreenAuthorization(
-      async () => Boolean(await resolveNovncTarget(req.url, secret, api)),
-      () => {
-        screenLog.warn("screen.proxy.websocket_revoked", bindings);
-        closeInitiator ??= "revoked";
-        socket.destroy();
-        upstream.destroy();
-      },
-    );
-    socket.once("close", () => {
-      logClose("client");
-      stopChecking();
-      upstream.destroy();
-    });
-    upstream.once("close", () => {
-      logClose("upstream");
-      stopChecking();
-      socket.destroy();
-    });
-    upstream.once(target.protocol === "https:" ? "secureConnect" : "connect", () => {
-      const headerLines = [
-        `${req.method ?? "GET"} ${target.path} HTTP/1.1`,
-        `Host: ${target.hostname}:${target.port}`,
-      ];
-      for (const [key, value] of Object.entries(safeProxyHeaders(req.headers))) {
-        headerLines.push(`${key}: ${Array.isArray(value) ? value.join(",") : value}`);
-      }
-      upstream.write(`${headerLines.join("\r\n")}\r\n\r\n`);
-      if (head.length) upstream.write(head);
-      socket.pipe(upstream);
-      const responseChunks: Buffer[] = [];
-      let responseSize = 0;
-      let responseTail = Buffer.alloc(0);
-      const forwardHandshake = (chunk: Buffer) => {
-        responseChunks.push(chunk);
-        responseSize += chunk.length;
-        if (responseSize > 64 * 1024) {
-          screenLog.warn("screen.proxy.websocket_handshake_failed", {
-            ...bindings,
-            reason: "header_too_large",
-          });
-          socket.destroy();
-          upstream.destroy();
-          return;
-        }
-        const boundarySearch = Buffer.concat([responseTail, chunk]);
-        if (boundarySearch.indexOf("\r\n\r\n") < 0) {
-          responseTail = Buffer.from(boundarySearch.subarray(-3));
-          return;
-        }
-        const responseHead = Buffer.concat(responseChunks, responseSize);
-        const safe = stripSensitiveHandshakeHeaders(responseHead);
-        if (!safe) {
-          screenLog.warn("screen.proxy.websocket_handshake_failed", {
-            ...bindings,
-            reason: "malformed_response",
-          });
-          socket.destroy();
-          upstream.destroy();
-          return;
-        }
-        const status = Number(
-          responseHead
-            .toString("latin1", 0, responseHead.indexOf("\r\n"))
-            .match(/^HTTP\/1\.\d (\d{3})/)?.[1] ?? 0,
-        );
-        if (status !== 101) {
-          screenLog.warn("screen.proxy.websocket_handshake_failed", {
-            ...bindings,
-            reason: "upstream_status",
-            "http.status": status,
-          });
-        } else {
-          upgraded = true;
-          screenLog.info("screen.proxy.websocket_upgraded", {
-            ...bindings,
-            "screen.duration_ms": Date.now() - startedAt,
-          });
-        }
-        upstream.off("data", forwardHandshake);
-        socket.write(safe);
-        upstream.pipe(socket);
-      };
-      upstream.on("data", forwardHandshake);
-    });
-    upstream.on("error", (error) => {
-      screenLog.warn("screen.proxy.websocket_error", {
-        ...bindings,
-        "screen.side": "upstream",
-        "error.code": socketErrorCode(error),
-      });
-      closeInitiator ??= "upstream";
-      socket.destroy();
-    });
-    socket.on("error", (error) => {
-      screenLog.warn("screen.proxy.websocket_error", {
-        ...bindings,
-        "screen.side": "client",
-        "error.code": socketErrorCode(error),
-      });
-      closeInitiator ??= "client";
-      upstream.destroy();
-    });
-  });
-}
-
-const NOVNC_STORAGE_SHIM_HOSTS = [".app.sb.createos.sh"];
-
-function isCreateOSNovncHost(hostname: string) {
-  return NOVNC_STORAGE_SHIM_HOSTS.some((suffix) => hostname.endsWith(suffix));
-}
-
-function shouldInjectNovncStorageShim(headers: http.IncomingHttpHeaders, hostname: string) {
-  if (!isCreateOSNovncHost(hostname)) return false;
-  if (headers["content-encoding"]) return false;
-  const contentType = String(headers["content-type"] ?? "").toLowerCase();
-  return contentType.includes("text/html") || contentType.includes("application/xhtml+xml");
-}
-
-function injectNovncStorageShim(html: string) {
-  const shim = `<script>
-Object.defineProperty(window, "localStorage", {
-  configurable: true,
-  value: {
-    getItem() { return null; },
-    setItem() {},
-    removeItem() {},
-    clear() {},
-  },
-});
-</script>`;
-  return html.includes("<head>")
-    ? html.replace("<head>", `<head>${shim}`)
-    : html.replace(/<script\b/i, `${shim}<script`);
-}
-
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
+  // Names this build in every API request; the dev server has none, so the handshake stays off.
+  const buildId = command === "build" ? buildIdAt(new Date()) : "";
   const rootEnv = loadEnv(mode, path.resolve(import.meta.dirname, "../.."), "");
-  const api = process.env.API_PROXY_TARGET ?? rootEnv.API_PROXY_TARGET ?? "http://127.0.0.1:3100";
-  const previewHost = process.env.RAKAZO_HOST ?? rootEnv.RAKAZO_HOST ?? "localhost";
-  const screenProxySecret = () =>
-    resolveScreenProxySecret({
-      ...process.env,
-      SCREEN_PROXY_SECRET: process.env.SCREEN_PROXY_SECRET ?? rootEnv.SCREEN_PROXY_SECRET,
-      SANDBOX_SUPERVISOR_TOKEN:
-        process.env.SANDBOX_SUPERVISOR_TOKEN ?? rootEnv.SANDBOX_SUPERVISOR_TOKEN,
-      BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET ?? rootEnv.BETTER_AUTH_SECRET,
-    });
-  const performanceAssetDelayMs = Number(process.env.RAKAZO_PERFORMANCE_ASSET_DELAY_MS ?? 0);
-  const desktopStackToken =
-    process.env.RAKAZO_DESKTOP_STACK_TOKEN ?? rootEnv.RAKAZO_DESKTOP_STACK_TOKEN ?? "";
-  const imageTag = process.env.RAKAZO_IMAGE_TAG ?? rootEnv.RAKAZO_IMAGE_TAG ?? "edge";
+  const webPort = Number(process.env.WEB_PORT ?? rootEnv.WEB_PORT ?? 5173);
+  const settings = webServerSettings(
+    (name) => process.env[name] ?? rootEnv[name],
+    createServiceLogger({ service: "rakazo-web" }),
+  );
+  const { api, allowedHosts, appPolicy, instanceTheme } = settings;
+  // Set by the server built from this config; reusing one config object for two servers would
+  // leave the last one's list.
+  let proxyHosts: readonly string[] | true = [];
+  const proxy = apiProxy(api, () => proxyHosts);
   return {
+    build: {
+      sourcemap: true,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            // Shared chunks that build schemas run before the entry chunk's body, so the Zod
+            // config only lands in time when it ships inside Zod's own chunk.
+            groups: [
+              { name: "zod", test: /[\\/]node_modules[\\/]zod[\\/]|[\\/]src[\\/]zod-config\.ts$/ },
+            ],
+          },
+        },
+      },
+    },
+    define: { "import.meta.env.RAKAZO_BUILD": JSON.stringify(buildId) },
     plugins: [
+      // Rolldown pastes tldts's suffix trie into every charCodeAt call.
+      dedupeTldtsTrie(),
+      {
+        // The API reads this to name the deployed build, and a tab fetches it to confirm the
+        // server already serves a newer build before it reloads.
+        name: "rakazo-build-id",
+        apply: "build",
+        generateBundle() {
+          this.emitFile({ type: "asset", fileName: "build-id", source: `${buildId}\n` });
+        },
+      },
       react(),
       babel({ plugins: ["@lingui/babel-plugin-lingui-macro"] }),
       lingui(),
       tailwindcss(),
+      rakazoPwa(buildId),
       {
-        name: "rakazo-desktop-stack-probe",
-        configureServer: (server) => attachDesktopStackProbe(server, desktopStackToken, imageTag),
-        configurePreviewServer: (server) =>
-          attachDesktopStackProbe(server, desktopStackToken, imageTag),
-      },
-      {
-        name: "rakazo-performance-asset-delay",
-        configurePreviewServer(server) {
-          if (!Number.isFinite(performanceAssetDelayMs) || performanceAssetDelayMs <= 0) return;
-          server.middlewares.use((req, _res, next) => {
+        // Dev keeps React Refresh unrestricted in app pages; screen documents always use CSP.
+        name: "rakazo-content-security-policy",
+        generateBundle() {
+          for (const [pathname, asset] of Object.entries(wuyingScreenAssets)) {
+            this.emitFile({ type: "asset", fileName: pathname.slice(1), source: asset.source });
+          }
+        },
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
             const pathname = req.url?.split("?", 1)[0] ?? "/";
-            if (["/api", "/rpc", "/novnc"].some((prefix) => pathname.startsWith(prefix))) {
-              next();
+            if (pathname.startsWith(COMPUTER_SCREEN_PREFIX)) {
+              res.setHeader(
+                "content-security-policy",
+                contentSecurityPolicyFor(pathname, appPolicy, wuyingScreenPolicy)!,
+              );
+              if (pathname !== COMPUTER_SCREEN_RUNTIME_PATH)
+                res.setHeader("x-frame-options", "SAMEORIGIN");
+            }
+            const asset = Object.hasOwn(wuyingScreenAssets, pathname)
+              ? wuyingScreenAssets[pathname]
+              : undefined;
+            if (asset) {
+              res.setHeader("content-type", asset.type);
+              res.end(asset.source);
               return;
             }
-            setTimeout(next, performanceAssetDelayMs);
+            next();
+          });
+          server.middlewares.use(sharedPageHeaders);
+          if (instanceTheme) server.middlewares.use(instanceTheme);
+          attachDesktopStackProbe(server, settings);
+          // The hosts the running server allows, as Vite resolved them, for proxied upgrades.
+          proxyHosts = server.config.server.allowedHosts;
+          attachNovncProxy(server, settings);
+        },
+        configurePreviewServer(server) {
+          proxyHosts = server.config.preview.allowedHosts;
+          const { config } = server;
+          const outDir = path.resolve(config.root, config.build.outDir);
+          // Returned as a post hook, so it runs after Vite's SPA fallback has resolved the page.
+          return attachPreviewMiddleware(server, settings, {
+            root: config.root,
+            outDir,
+            assetsDir: path.join(outDir, config.build.assetsDir),
+            assetsUrl: `${config.base}${config.build.assetsDir}/`,
           });
         },
       },
       {
-        name: "rakazo-novnc-proxy",
-        configureServer: (server) => attachNovncProxy(server, screenProxySecret(), api),
-        configurePreviewServer: (server) => attachNovncProxy(server, screenProxySecret(), api),
+        // Without RAKAZO_THEME the page never links the theme, so the default deploy is unchanged.
+        name: "rakazo-instance-theme",
+        transformIndexHtml: (html) =>
+          command === "serve" && instanceTheme ? withInstanceThemeLink(html) : html,
       },
     ],
-    // The server image builds hidden maps, uploads them to the error collector, then deletes them
-    // (infra/compose/Dockerfile). Other builds, the desktop bundle included, ship no maps.
-    build: { sourcemap: process.env.WEB_SOURCEMAPS === "hidden" ? "hidden" : false },
     server: {
-      host: "127.0.0.1",
+      host: process.env.RAKAZO_DEV_HOST ?? rootEnv.RAKAZO_DEV_HOST ?? "127.0.0.1",
       port: webPort,
       strictPort: true,
-      proxy: {
-        "/api": { target: api, changeOrigin: true },
-        "/rpc": { target: api, changeOrigin: true },
-      },
+      allowedHosts,
+      proxy,
     },
     preview: {
       host: "0.0.0.0",
-      port: Number(process.env.WEB_PORT ?? 5173),
-      allowedHosts: [previewHost],
-      proxy: {
-        "/api": { target: api, changeOrigin: true },
-        "/rpc": { target: api, changeOrigin: true },
-      },
+      port: webPort,
+      allowedHosts,
+      proxy,
     },
   };
 });

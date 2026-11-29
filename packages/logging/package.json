@@ -9,6 +9,16 @@
       "development": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./best-effort": {
+      "types": "./src/best-effort.ts",
+      "development": "./src/best-effort.ts",
+      "default": "./src/best-effort.ts"
+    },
+    "./console-logger": {
+      "types": "./src/console-logger.ts",
+      "development": "./src/console-logger.ts",
+      "default": "./src/console-logger.ts"
+    },
     "./hono": {
       "types": "./src/hono.ts",
       "development": "./src/hono.ts",
@@ -18,19 +28,26 @@
       "types": "./src/axiom.ts",
       "development": "./src/axiom.ts",
       "default": "./src/axiom.ts"
-    }
+    },
+    "./event-loop": {
+      "types": "./src/event-loop.ts",
+      "development": "./src/event-loop.ts",
+      "default": "./src/event-loop.ts"
+    },
+    "./monitoring": "./src/monitoring.ts"
   },
   "scripts": {
-    "check": "tsc --noEmit -p tsconfig.json",
+    "check": "tsrs --noEmit -p tsconfig.json",
     "test": "vitest run --root ../.. packages/logging/src"
   },
   "dependencies": {
     "@axiomhq/js": "2.0.0",
-    "@sentry/node": "11.5.0",
-    "hono": "4.13.7"
+    "@sentry/node": "11.11.0",
+    "hono": "4.13.17"
   },
   "devDependencies": {
+    "fast-check": "4.10.2",
     "typescript": "7.0.2",
-    "vitest": "4.1.11"
+    "vitest": "5.1.0"
   }
 }

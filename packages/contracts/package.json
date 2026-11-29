@@ -3,25 +3,50 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./src/index.ts",
       "development": "./src/index.ts",
       "default": "./src/index.ts"
     },
-    "./local-settings": "./src/local-settings.js",
-    "./brand": "./src/brand.js"
+    "./local-settings": "./src/clients/local-settings.js",
+    "./client-build": {
+      "types": "./src/clients/client-build.ts",
+      "development": "./src/clients/client-build.ts",
+      "default": "./src/clients/client-build.ts"
+    },
+    "./network-host": {
+      "types": "./src/clients/network-host.ts",
+      "development": "./src/clients/network-host.ts",
+      "default": "./src/clients/network-host.ts"
+    },
+    "./user-devices": {
+      "types": "./src/account/user-devices.ts",
+      "development": "./src/account/user-devices.ts",
+      "default": "./src/account/user-devices.ts"
+    },
+    "./test-timing": {
+      "types": "./src/testing/timing.test-support.ts",
+      "development": "./src/testing/timing.test-support.ts",
+      "default": "./src/testing/timing.test-support.ts"
+    },
+    "./content-security-policy": {
+      "types": "./src/clients/content-security-policy.ts",
+      "development": "./src/clients/content-security-policy.ts",
+      "default": "./src/clients/content-security-policy.ts"
+    }
   },
   "scripts": {
-    "check": "tsc --noEmit -p tsconfig.json",
+    "check": "tsrs --noEmit -p tsconfig.json",
     "test": "vitest run --root ../.. packages/contracts/src"
   },
   "dependencies": {
-    "@orpc/contract": "1.15.0",
-    "zod": "4.6.2"
+    "@orpc/contract": "1.16.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "typescript": "7.0.2",
-    "vitest": "4.1.11"
+    "vitest": "5.1.0"
   }
 }

@@ -1,0 +1,11 @@
+{
+  "ios": {
+    "NSCameraUsageDescription": "Legiara はボットへのメッセージに写真を添付するためにカメラを使用します。",
+    "NSPhotoLibraryUsageDescription": "Legiara はボットへのメッセージに画像を添付するために写真ライブラリを使用します。",
+    "NSPhotoLibraryAddUsageDescription": "Legiara は成果物からダウンロードした写真やビデオを写真ライブラリに保存します。",
+    "NSLocalNetworkUsageDescription": "Legiara はローカルネットワーク上のセルフホストの Legiara サーバーに接続します。",
+    "NSMicrophoneUsageDescription": "Legiara はボットとの音声通話にマイクを使用します。",
+    "NSSpeechRecognitionUsageDescription": "Legiara は音声通話中にあなたの話した内容をメッセージに変換します。",
+    "NSFaceIDUsageDescription": "Legiara に Face ID の使用を許可します。"
+  }
+}
