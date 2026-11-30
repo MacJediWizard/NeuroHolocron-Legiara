@@ -13,11 +13,15 @@ import urllib.parse
 import urllib.request
 
 from aiosmtpd.controller import Controller
+from aiosmtpd.smtp import SMTP
 
 DOMAIN = os.environ["INBOUND_EMAIL_DOMAIN"].strip().lower()
 SECRET = os.environ["INBOUND_EMAIL_SECRET"].strip()
 TARGET = os.environ["INBOUND_TARGET_URL"]
 MAX_BYTES = 25 * 1024 * 1024
+# Each session can buffer one MAX_BYTES message; this bounds memory to a few of them.
+MAX_SESSIONS = 3
+MAX_RECIPIENTS = 20
 
 log = logging.getLogger("inbound-mail")
 
@@ -44,6 +48,8 @@ class Handler:
     async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
         if address.rsplit("@", 1)[-1].lower() != DOMAIN:
             return "550 5.7.1 Relaying denied"
+        if len(envelope.rcpt_tos) >= MAX_RECIPIENTS:
+            return "452 4.5.3 Too many recipients"
         envelope.rcpt_tos.append(address)
         return "250 OK"
 
@@ -60,10 +66,34 @@ class Handler:
         return "250 OK"
 
 
+class LimitedSMTP(SMTP):
+    active = 0
+
+    def connection_made(self, transport):
+        if LimitedSMTP.active >= MAX_SESSIONS:
+            transport.write(b"421 4.3.2 Too busy, try again later\r\n")
+            transport.close()
+            return
+        LimitedSMTP.active += 1
+        self._counted = True
+        super().connection_made(transport)
+
+    def connection_lost(self, error):
+        if getattr(self, "_counted", False):
+            LimitedSMTP.active -= 1
+            self._counted = False
+            super().connection_lost(error)
+
+
+class LimitedController(Controller):
+    def factory(self):
+        return LimitedSMTP(self.handler, **self.SMTP_kwargs)
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("mail.log").setLevel(logging.WARNING)
-    controller = Controller(
+    controller = LimitedController(
         Handler(), hostname="0.0.0.0", port=2525, data_size_limit=MAX_BYTES, decode_data=False
     )
     controller.start()

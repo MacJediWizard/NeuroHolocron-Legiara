@@ -31,7 +31,7 @@ services:
     cap_drop:
       - ALL
     pids_limit: 64
-    mem_limit: 128m
+    mem_limit: 256m
     environment:
       INBOUND_EMAIL_DOMAIN: ${INBOUND_EMAIL_DOMAIN:?Set INBOUND_EMAIL_DOMAIN in .env}
       INBOUND_EMAIL_SECRET: ${INBOUND_EMAIL_SECRET:?Set INBOUND_EMAIL_SECRET in .env}
