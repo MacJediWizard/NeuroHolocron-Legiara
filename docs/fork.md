@@ -13,6 +13,7 @@ brand applied; nothing else is changed by hand.
 | `fork/brand.mjs`                     | Rewrites upstream brand text across tracked files; `--check` verifies |
 | `fork/icons.mjs`                     | Writes every platform icon from `fork/icon.png`                       |
 | `fork/sync.sh`                       | Pulls upstream and re-applies the layer                               |
+| `fork/deploy/`                       | Shadow-mode self-host overlay, inbound mail bridge, runbook           |
 | `.github/workflows/fork-*.yml`       | Fork-only CI                                                          |
 | `.claude/CLAUDE.md`, `docs/fork.md`  | Fork instructions and docs                                            |
 
