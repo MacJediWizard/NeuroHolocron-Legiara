@@ -1,0 +1,46 @@
+# Shadow-mode overlay for the published-images stack. Install it beside upstream's file as
+# docker-compose.override.yml, which install-images.sh and Compose both load automatically.
+#
+# Nothing in this stack can send email: account mail and bot mail are forced off here, so a
+# value added to .env later has no effect until this overlay is changed on purpose.
+# Bot mail can still be received (profile "mail"): see fork/deploy/README.md.
+
+x-no-outbound-email: &no-outbound-email
+  EMAIL_PROVIDER: none
+  EMAIL_API_KEY: ""
+  SMTP_URL: ""
+  BOT_EMAIL_SMTP_URL: ""
+
+services:
+  api:
+    environment: *no-outbound-email
+
+  worker:
+    environment: *no-outbound-email
+
+  # SMTP in, HTTPS-to-the-API out. Receives only for INBOUND_EMAIL_DOMAIN and never relays.
+  inbound-mail:
+    profiles: [mail]
+    build: ./inbound-mail
+    image: legiara-inbound-mail:local
+    restart: unless-stopped
+    read_only: true
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 256m
+    environment:
+      INBOUND_EMAIL_DOMAIN: ${INBOUND_EMAIL_DOMAIN:?Set INBOUND_EMAIL_DOMAIN in .env}
+      INBOUND_EMAIL_SECRET: ${INBOUND_EMAIL_SECRET:?Set INBOUND_EMAIL_SECRET in .env}
+      INBOUND_TARGET_URL: http://api:3100/api/v1/email/inbound
+    ports:
+      # Bind to the address Mailcow reaches this host on, and firewall it to Mailcow only.
+      - "${INBOUND_MAIL_BIND:-127.0.0.1}:${INBOUND_MAIL_PORT:-2525}:2525"
+    networks:
+      - app
+    depends_on:
+      api:
+        condition: service_healthy
