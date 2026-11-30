@@ -23,7 +23,7 @@ export const areas = [
         id: "server-address",
         name: "Choose the server",
         web: [],
-        mobile: ["server"],
+        mobile: ["server", "index"],
         exact: ["src/auth/sign-in.contract", "pane:server"],
         status: "done",
       },
@@ -226,6 +226,15 @@ export const areas = [
         mobile: ["thread", "image"],
         exact: ["route:chat", "src/thread/attachments.contract"],
         status: "done",
+      },
+      {
+        id: "inline-video",
+        name: "Play MP4 attachments in the transcript",
+        web: ["pages/shell/chat/message-view.tsx", "components/messages/ArtifactFileCard.tsx"],
+        mobile: ["thread"],
+        exact: ["src/thread/attachments.contract"],
+        status: "partial",
+        gap: "Exact saves or shares the file because its UI has no video player.",
       },
       {
         id: "rich-cards",
@@ -677,7 +686,7 @@ export const areas = [
       {
         id: "admin",
         name: "Server admin access",
-        web: ["/admin/access"],
+        web: ["/admin", "/admin/access"],
         mobile: [],
         mobileGap: "Web only.",
         exact: [],

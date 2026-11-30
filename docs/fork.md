@@ -6,15 +6,15 @@ brand applied; nothing else is changed by hand.
 
 ## Fork layer
 
-| Path                                 | Purpose                                                               |
-| ------------------------------------ | --------------------------------------------------------------------- |
-| `fork/brand.json`                    | Product name, app ids, domain, source repo, operator                  |
-| `fork/icon.png`                      | Master image every platform icon is generated from                    |
-| `fork/brand.mjs`                     | Rewrites upstream brand text across tracked files; `--check` verifies |
-| `fork/icons.mjs`                     | Writes every platform icon from `fork/icon.png`                       |
-| `fork/sync.sh`                       | Pulls upstream and re-applies the layer                               |
-| `.github/workflows/fork-*.yml`       | Fork-only CI                                                          |
-| `.claude/CLAUDE.md`, `docs/fork.md`  | Fork instructions and docs                                            |
+| Path                                | Purpose                                                               |
+| ----------------------------------- | --------------------------------------------------------------------- |
+| `fork/brand.json`                   | Product name, app ids, domain, source repo, operator                  |
+| `fork/icon.png`                     | Master image every platform icon is generated from                    |
+| `fork/brand.mjs`                    | Rewrites upstream brand text across tracked files; `--check` verifies |
+| `fork/icons.mjs`                    | Writes every platform icon from `fork/icon.png`                       |
+| `fork/sync.sh`                      | Pulls upstream and re-applies the layer                               |
+| `.github/workflows/fork-*.yml`      | Fork-only CI                                                          |
+| `.claude/CLAUDE.md`, `docs/fork.md` | Fork instructions and docs                                            |
 
 The brand rewrite leaves upstream's name in changelogs, LICENSE and NOTICE (credit), database
 migrations (checksummed), lockfiles, lines marked `brand:keep`, and workflow lines that test
