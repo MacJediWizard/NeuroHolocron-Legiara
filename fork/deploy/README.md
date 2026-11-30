@@ -156,10 +156,19 @@ OIDC_NAME=SSO
 `docker compose up -d api`. Sign in with the bootstrapped account, then **Link SSO**. Signups stay
 closed, so the provider cannot create accounts. Details: `docs/self-host-accounts.md`.
 
-## 8. Bot mail (receive only)
+## 8. Agent mail
 
-Bots get addresses at a domain used for nothing else, never a cold-sending domain. Mailcow
-receives it, filters it, and hands it to the bridge.
+Agent mailboxes and task handoffs come from Legiara Mail
+(`macjediwizard/neuroholocron-legiara-mail`), deployed in shadow mode with its own
+`deploy/legiara-shadow/README.md`. Bots reach it as a remote MCP server. Start there.
+
+The steps below turn on Legiara's built-in bot addresses as well. They are optional and stay off
+unless `COMPOSE_PROFILES=mail` is set. If you use both, give each its own subdomain.
+
+### Built-in bot addresses (optional, receive only)
+
+Use a domain used for nothing else, never a cold-sending domain. Mailcow receives it, filters it,
+and hands it to the bridge.
 
 1. `.env`:
 
@@ -171,8 +180,9 @@ receives it, filters it, and hands it to the bridge.
    COMPOSE_PROFILES=mail
    ```
 
-2. DNS: `MX bots.example.com -> <mailcow hostname>`. No SPF, DKIM or DMARC records that would
-   authorize anything to send as this domain.
+2. DNS: `MX bots.example.com -> <mailcow hostname>`, `TXT "v=spf1 -all"`, and
+   `_dmarc.bots.example.com TXT "v=DMARC1; p=reject"`. Nothing sends as this domain, so spoofs
+   of it are rejected elsewhere. No DKIM key.
 3. Mailcow: add `bots.example.com` as a domain with **Relay this domain** and **Relay all
    recipients** on and no mailboxes. Under **Configuration → Routing → Transport maps**, add
    destination `bots.example.com`, next hop `[<this host>]:2525`.
