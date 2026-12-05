@@ -2,7 +2,7 @@
 
 This repository is Rakazo (`upstream`, github.com/rakazobot/rakazo) published as the product
 named in `fork/brand.json`. Everything outside the fork layer is upstream's code with that
-brand applied; nothing else is changed by hand.
+brand and the few patches in `fork/brand.mjs` applied; nothing else is changed by hand.
 
 ## Fork layer
 
@@ -12,6 +12,7 @@ brand applied; nothing else is changed by hand.
 | `fork/icon.png`                     | Master image every platform icon is generated from                    |
 | `fork/brand.mjs`                    | Rewrites upstream brand text across tracked files; `--check` verifies |
 | `fork/icons.mjs`                    | Writes every platform icon from `fork/icon.png`                       |
+| `fork/www/`                         | Templates for the paid support pages                                  |
 | `fork/sync.sh`                      | Pulls upstream and re-applies the layer                               |
 | `.github/workflows/fork-*.yml`      | Fork-only CI                                                          |
 | `.claude/CLAUDE.md`, `docs/fork.md` | Fork instructions and docs                                            |
@@ -26,6 +27,21 @@ image names and repo checks depend on it.
 When a sync's tests fail on the name, the fix goes in `fork/brand.mjs`: a rule when upstream copy
 is at a length budget, or an entry in `FIXTURES` when a test spells the name in a form the rules
 leave alone (lowercase, or joined onto other text).
+
+`PATCHES` in `fork/brand.mjs` holds the behavior changes: with no hosted server, the desktop app
+opens setup on a first launch and offers no Cloud choice. A sync fails if upstream changes a
+patched line; update the patch, or delete it once the fork runs a hosted server.
+
+The mobile app's support prompt opens `/supporter` and `/priority-support`, which upstream
+redirects to its own payment pages. Here `fork/www` generates a page for each, and
+`paymentLinks` in `fork/brand.json` holds the links they open. An empty link shows that subscriptions are
+not open. The brand check rejects any other Stripe payment link.
+
+## Releasing
+
+Set `version` in `fork/brand.json` to the new version, run `node fork/brand.mjs`, merge, then tag
+that commit `vX.Y.Z`. The packaged desktop app pulls the server images with that tag, so a tag
+that differs from the version fails the Fork brand check.
 
 ## Pulling upstream
 

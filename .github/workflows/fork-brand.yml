@@ -3,6 +3,7 @@ name: Fork brand
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -18,3 +19,8 @@ jobs:
           node-version: 24
       - name: Tracked files carry the fork's brand
         run: node fork/brand.mjs --check
+      - name: The desktop version names this release
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node fork/brand.mjs --release "$TAG"

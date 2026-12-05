@@ -111,7 +111,7 @@ function launch(extraEnv: Record<string, string> = {}) {
   });
 }
 
-test("setup offers Legiara Cloud first, with local and existing instances", async () => {
+test("setup offers local and existing instances", async () => {
   app = await launch();
   if (process.env.RAKAZO_E2E_EXECUTABLE) {
     expect(await app.evaluate(({ app }) => app.isPackaged)).toBe(true);
@@ -120,14 +120,12 @@ test("setup offers Legiara Cloud first, with local and existing instances", asyn
 
   await expect(setup.getByRole("heading", { name: "Welcome to Legiara" })).toBeVisible();
   await expect(setup.getByText("Choose where Legiara runs.")).toBeVisible();
-  await expect(setup.getByText("Legiara Cloud", { exact: true })).toBeVisible();
+  await expect(setup.getByText("Legiara Cloud", { exact: true })).toBeHidden();
   await expect(setup.getByText("This computer", { exact: true })).toBeVisible();
   await expect(setup.getByText("Existing instance", { exact: true })).toBeVisible();
   await expect(setup.locator(".card")).toHaveCount(0);
 
-  // Cloud is the default: one click opens the hosted app, with nothing to fill in.
-  await expect(setup.getByRole("radio", { name: /Legiara Cloud/ })).toBeChecked();
-  await expect(setup.locator("#panel-new")).toBeHidden();
+  await expect(setup.getByRole("radio", { name: /This computer/ })).toBeChecked();
   await expect(setup.locator("#panel-existing")).toBeHidden();
   await expect(setup.getByRole("button", { name: "Check connection" })).toBeHidden();
   await expect(setup.getByRole("button", { name: "Continue" })).toBeEnabled();
@@ -204,7 +202,7 @@ test("setup lays out right to left in Hebrew", async () => {
   });
 });
 
-test("Legiara Cloud saves the hosted address and is reselected when saved", async () => {
+test.skip("Legiara Cloud saves the hosted address and is reselected when saved", async () => {
   app = await launch();
   const setup = await app.firstWindow();
   await expect(setup.getByRole("radio", { name: /Legiara Cloud/ })).toBeChecked();

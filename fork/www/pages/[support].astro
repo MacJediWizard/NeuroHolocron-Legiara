@@ -1,0 +1,94 @@
+---
+// Generated from fork/www by fork/brand.mjs.
+import Button from "../components/Button.astro";
+import BaseLayout from "../layouts/BaseLayout.astro";
+import { SITE_NAME } from "../site";
+import { SUPPORT_EMAIL, supportPaths } from "../support-plans";
+
+export const getStaticPaths = supportPaths;
+
+const { name, price, about, paymentUrl } = Astro.props;
+---
+
+<BaseLayout title={`${SITE_NAME} ${name}`} description={about}>
+  <main id="main" class="support">
+    <section class="support__brand">
+      <a class="support__logo" href="/">
+        <img src="/brand/rakazo-mark.png" width="96" height="96" alt="" />
+        {SITE_NAME}
+      </a>
+      <h1>Subscribe to {SITE_NAME} {name}</h1>
+      <p class="support__price"><strong>{price}</strong> per month</p>
+      <p>{about}</p>
+    </section>
+    <section class="support__action">
+      {
+        paymentUrl ? (
+          <Button href={paymentUrl}>Continue to payment</Button>
+        ) : (
+          <>
+            <p>Subscriptions are not open yet.</p>
+            <Button href={`mailto:${SUPPORT_EMAIL}`}>Email support</Button>
+          </>
+        )
+      }
+    </section>
+  </main>
+</BaseLayout>
+
+<style>
+  .support {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    min-height: 100vh;
+  }
+
+  .support section {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 16px;
+    padding: 48px clamp(24px, 8vw, 120px);
+  }
+
+  .support__brand {
+    background: #000;
+    color: var(--panel-copy);
+  }
+
+  .support__logo {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: #fff;
+    font-size: 28px;
+    font-weight: 600;
+  }
+
+  .support h1 {
+    margin: 24px 0 0;
+    font-size: 20px;
+    font-weight: 500;
+  }
+
+  .support__price strong {
+    color: #fff;
+    font-size: 48px;
+    font-weight: 600;
+  }
+
+  .support__action {
+    align-items: flex-start;
+  }
+
+  @media (max-width: 720px) {
+    .support {
+      grid-template-columns: 1fr;
+      grid-template-rows: auto 1fr;
+    }
+
+    .support__action {
+      justify-content: flex-start !important;
+    }
+  }
+</style>
