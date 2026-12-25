@@ -100,7 +100,7 @@ const PATCHES = {
       '{\n      "source": "/discord",',
     ],
   ],
-  // The sign-in page shows this fork's icon in place of upstream's bot.
+  // The sign-in page shows this fork's animated logo, still when motion is reduced.
   "apps/web/src/pages/auth/Auth.tsx": [
     [
       'import { BOT_COLOR_LIST, signInProviders } from "@rakazo/contracts";',
@@ -112,7 +112,27 @@ const PATCHES = {
     ],
     [
       '<LogoAvatar\n              size={74}\n              avatarValue={BOT_COLOR_LIST.find((color) => color.id === "orange")?.hex}\n              motion={false}\n            />',
-      '<img\n              src="/icon-192.png"\n              alt=""\n              width={74}\n              height={74}\n              className="rounded-2xl"\n              data-rakazo-logo=""\n            />',
+      `<video
+              src="/logo-animated.mp4"
+              autoPlay
+              muted
+              loop
+              playsInline
+              width={152}
+              height={152}
+              className="rounded-3xl motion-reduce:hidden"
+              data-rakazo-logo=""
+            />
+            <img
+              src="/icon-512.png"
+              alt=""
+              width={152}
+              height={152}
+              className="hidden rounded-3xl motion-reduce:block"
+            />
+            <p className="mt-3 text-sm text-muted-foreground">
+              <Trans>by ${brand.operatorName}</Trans>
+            </p>`,
     ],
   ],
   "apps/desktop/package.json": [
