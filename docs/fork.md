@@ -15,6 +15,7 @@ brand and the few patches in `fork/brand.mjs` applied; nothing else is changed b
 | `fork/icons.mjs`                    | Writes every platform icon from `fork/icon.png`                       |
 | `fork/www/`                         | Templates for the paid support pages                                  |
 | `fork/sync.sh`                      | Pulls upstream and re-applies the layer                               |
+| `fork/deploy/`                      | Shadow-mode self-host overlay, inbound mail bridge, runbook           |
 | `.github/workflows/fork-*.yml`      | Fork-only CI                                                          |
 | `.claude/CLAUDE.md`, `docs/fork.md` | Fork instructions and docs                                            |
 
