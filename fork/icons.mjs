@@ -1,4 +1,5 @@
-// Generates every platform icon from fork/icon.png (square, opaque). Re-run after replacing it.
+// Generates every platform icon from fork/icon.png (square, opaque) and copies the sign-in
+// animation from fork/logo.mp4 (320px, already sized for the page). Re-run after replacing either.
 //   node fork/icons.mjs   (needs pnpm install; sharp comes from @rakazo/ui-tokens)
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -11,6 +12,7 @@ const at = (file) => path.join(root, file);
 const sharp = createRequire(at("packages/ui-tokens/package.json"))("sharp");
 const { productName: PRODUCT_NAME } = JSON.parse(readFileSync(at("fork/brand.json"), "utf8"));
 const MASTER = at("fork/icon.png");
+const LOGO = at("fork/logo.mp4");
 const full = (size) => sharp(MASTER).resize(size, size).png().toBuffer();
 
 async function onCanvas(canvas, image) {
@@ -116,6 +118,7 @@ const outputs = {
   "apps/web/public/favicon.png": () => full(128),
   "apps/web/public/icon-192.png": () => full(192),
   "apps/web/public/icon-512.png": () => full(512),
+  "apps/web/public/logo-animated.mp4": () => readFileSync(LOGO),
   "apps/www/public/apple-touch-icon.png": () => full(180),
   "apps/www/public/favicon-16x16.png": () => full(16),
   "apps/www/public/favicon-32x32.png": () => full(32),
