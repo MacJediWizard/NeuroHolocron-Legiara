@@ -1,8 +1,13 @@
 {
+  "version": "0.16.2",
   "productName": "Legiara",
   "mobileAppId": "com.legiara.app",
   "desktopAppId": "com.legiara.desktop",
   "domain": "legiara.com",
   "sourceRepo": "MacJediWizard/NeuroHolocron-Legiara",
-  "operatorName": "MacJediWizard"
+  "operatorName": "MacJediWizard",
+  "paymentLinks": {
+    "supporter": "https://pay.macjediwizard.com/b/aFa3cx8k5eXK6FA53hfUQ01",
+    "prioritySupport": "https://pay.macjediwizard.com/b/28E5kF2ZLbLy3toeDRfUQ00"
+  }
 }

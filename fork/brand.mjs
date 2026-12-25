@@ -2,9 +2,10 @@
 // these rewrites, so a sync can always take upstream's version and re-run this.
 //   node fork/brand.mjs               rewrite tracked files in place
 //   node fork/brand.mjs --check       exit 1 if a tracked file still needs rewriting
+//   node fork/brand.mjs --release TAG exit 1 unless TAG is the version in brand.json
 //   node fork/brand.mjs --check DIR   exit 1 if a file under DIR (a build output) shows the upstream name
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -88,11 +89,112 @@ const FIXTURES = {
       : [],
 };
 
+// Behavior that assumes services only upstream runs. Applied to the whole file after the brand
+// text; a patch that matches neither spelling means upstream changed the code, and fails the run.
+// No hosted server exists for this fork, so a first launch opens setup, without a Cloud choice.
+const PATCHES = {
+  // Both paths were redirects to upstream's payment pages; GENERATED serves this fork's page.
+  "apps/www/vercel.json": [
+    [
+      /\{\n {6}"source": "\/supporter",[^}]*\},\n {4}\{\n {6}"source": "\/priority-support",[^}]*\},\n {4}\{\n {6}"source": "\/discord",/,
+      '{\n      "source": "/discord",',
+    ],
+  ],
+  "apps/desktop/package.json": [
+    // Packaged apps pull the server images tagged with this version, so it names this fork's tag.
+    [/^ {2}"version": "[^"]*",$/m, `  "version": "${brand.version}",`],
+  ],
+  "apps/desktop/src/main/setup/setup-config.ts": [
+    [
+      '"setup" };\n  return { kind: "app", url: RAKAZO_CLOUD_URL, source: "cloud" };',
+      '"setup" };\n  return { kind: "setup" };',
+    ],
+    [
+      `A first launch opens ${NAME}\n * Cloud; other servers are a choice made from setup later.`,
+      "A first launch opens setup.",
+    ],
+  ],
+  "apps/desktop/src/setup-renderer/setup.html": [
+    ['<label class="choice" for="mode-cloud">', '<label class="choice" for="mode-cloud" hidden>'],
+    ['name="mode" value="cloud" checked />', 'name="mode" value="cloud" />'],
+    ['name="mode" value="new" />', 'name="mode" value="new" checked />'],
+  ],
+  "apps/desktop/src/setup-renderer/setup.js": [
+    ['savedCloud ? "cloud" : state.saved.mode', 'savedCloud ? "existing" : state.saved.mode'],
+  ],
+  "apps/desktop/src/main/setup/setup-config.test.ts": [
+    [`opens ${NAME} Cloud on a first launch`, "opens setup on a first launch"],
+    [
+      'Target({})).toEqual({\n      kind: "app",\n      url: RAKAZO_CLOUD_URL,\n      source: "cloud",\n    });',
+      'Target({})).toEqual({ kind: "setup" });',
+    ],
+    [
+      '{ saved: null })).toMatchObject({ source: "cloud" })',
+      '{ saved: null })).toEqual({ kind: "setup" })',
+    ],
+  ],
+  "apps/desktop/src/main/setup/setup-store.test.ts": [
+    ["it cannot read, and Cloud only on a first launch", "it cannot read and on a first launch"],
+    [
+      'toMatchObject({\n      source: "cloud",\n    });',
+      'toEqual({\n      kind: "setup",\n    });',
+    ],
+  ],
+  "apps/desktop/e2e/setup.spec.ts": [
+    [`offers ${NAME} Cloud first, with local`, "offers local"],
+    [
+      `getByText("${NAME} Cloud", { exact: true })).toBeVisible()`,
+      `getByText("${NAME} Cloud", { exact: true })).toBeHidden()`,
+    ],
+    [
+      `  // Cloud is the default: one click opens the hosted app, with nothing to fill in.
+  await expect(setup.getByRole("radio", { name: /${NAME} Cloud/ })).toBeChecked();
+  await expect(setup.locator("#panel-new")).toBeHidden();
+`,
+      `  await expect(setup.getByRole("radio", { name: /This computer/ })).toBeChecked();
+`,
+    ],
+    [
+      `test("${NAME} Cloud saves the hosted address`,
+      `test.skip("${NAME} Cloud saves the hosted address`,
+    ],
+  ],
+};
+
+// Files upstream does not have, built from the templates in fork/www.
+const { supporter, prioritySupport } = brand.paymentLinks;
+const GENERATED = ["pages/[support].astro", "pages/[support].md.ts", "support-plans.ts"];
+const generate = (file) =>
+  Object.entries({
+    __NAME__: NAME,
+    __DOMAIN__: brand.domain,
+    __SUPPORTER_URL__: supporter,
+    __PRIORITY_SUPPORT_URL__: prioritySupport,
+  }).reduce(
+    (text, [token, value]) => text.replaceAll(token, () => value),
+    readFileSync(path.join(root, "fork/www", file), "utf8"),
+  );
+// Upstream's payment pages would collect this fork's subscriptions, so only these may appear.
+const PAYMENT_URL = /\bbuy\.stripe\.com\/[\w/-]*/g;
+const ownPayment = [supporter, prioritySupport].filter(Boolean);
+for (const url of ownPayment) {
+  if (!/^https:\/\/[^\s"'`$\\]+$/.test(url)) throw new Error(`Not a payment link: ${url}`);
+}
+
 const isText = (bytes) => !bytes.subarray(0, 8192).includes(0);
+
+function patch(file, source) {
+  return (PATCHES[file] ?? []).reduce((text, [find, value]) => {
+    const patched = text.replace(find, () => value);
+    if (patched.split(value).length !== 2)
+      throw new Error(`${file}: upstream changed the code patched by: ${value}`);
+    return patched;
+  }, source);
+}
 
 function rebrand(file, source) {
   const rules = [...REWRITES, ...(FIXTURES[file] ?? [])];
-  return source
+  const text = source
     .split("\n")
     .map((line) =>
       SKIP_LINE.test(line)
@@ -100,9 +202,17 @@ function rebrand(file, source) {
         : rules.reduce((text, [pattern, value]) => text.replace(pattern, value), line),
     )
     .join("\n");
+  return patch(file, text);
 }
 
 const args = process.argv.slice(2);
+if (args[0] === "--release") {
+  if (args[1] !== `v${brand.version}`) {
+    console.error(`Tag ${args[1]} is not v${brand.version}, the version in fork/brand.json.`);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 const check = args.includes("--check");
 const outputDir = args.find((arg) => arg !== "--check");
 
@@ -125,7 +235,20 @@ if (outputDir) {
 const files = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" })
   .split("\0")
   .filter((file) => file && !SKIP_FILES.some((pattern) => pattern.test(file)));
+const missing = Object.keys(PATCHES).filter((file) => !files.includes(file));
+if (missing.length > 0) {
+  throw new Error(`Patched files no longer exist upstream: ${missing.join(", ")}`);
+}
 const stale = [];
+for (const source of GENERATED) {
+  const file = `apps/www/src/${source}`;
+  const absolute = path.join(root, file);
+  const content = generate(source);
+  if (existsSync(absolute) && readFileSync(absolute, "utf8") === content) continue;
+  stale.push(file);
+  if (!check) writeFileSync(absolute, content);
+}
+const foreignPayment = [];
 for (const file of files) {
   const absolute = path.join(root, file);
   let bytes;
@@ -137,6 +260,8 @@ for (const file of files) {
   if (!isText(bytes)) continue;
   const source = bytes.toString("utf8");
   const branded = rebrand(file, source);
+  const links = branded.match(PAYMENT_URL) ?? [];
+  if (links.some((link) => !ownPayment.includes(`https://${link}`))) foreignPayment.push(file);
   if (branded === source) continue;
   stale.push(file);
   if (!check) writeFileSync(absolute, branded);
@@ -151,6 +276,10 @@ if (!check && stale.length > 0) {
   );
 }
 
+if (foreignPayment.length > 0) {
+  console.error(`Payment links not in fork/brand.json:\n  ${foreignPayment.join("\n  ")}`);
+  process.exit(1);
+}
 if (check && stale.length > 0) {
   console.error(`Upstream brand text in:\n  ${stale.join("\n  ")}\nRun: node fork/brand.mjs`);
   process.exit(1);

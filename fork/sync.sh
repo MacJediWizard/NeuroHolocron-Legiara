@@ -32,6 +32,8 @@ git add -- $paths
 
 pnpm install --frozen-lockfile
 node fork/brand.mjs
+# Upstream has no such files, so git add -u would miss them.
+git add -- 'apps/www/src/pages/[[]support]*' apps/www/src/support-plans.ts
 icons=$(node fork/icons.mjs | sed -n 's/^wrote //p')
 node fork/brand.mjs --check
 # read-tree already staged upstream's new files and -u keeps untracked local files out of the
