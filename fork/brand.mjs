@@ -100,6 +100,21 @@ const PATCHES = {
       '{\n      "source": "/discord",',
     ],
   ],
+  // The sign-in page shows this fork's icon in place of upstream's bot.
+  "apps/web/src/pages/auth/Auth.tsx": [
+    [
+      'import { BOT_COLOR_LIST, signInProviders } from "@rakazo/contracts";',
+      'import { signInProviders } from "@rakazo/contracts";',
+    ],
+    [
+      'import {\n  Button,\n  Input,\n  InputOTP,\n  InputOTPGroup,\n  InputOTPSlot,\n  Label,\n  LogoAvatar,\n} from "@rakazo/ui-web";',
+      'import { Button, Input, InputOTP, InputOTPGroup, InputOTPSlot, Label } from "@rakazo/ui-web";',
+    ],
+    [
+      '<LogoAvatar\n              size={74}\n              avatarValue={BOT_COLOR_LIST.find((color) => color.id === "orange")?.hex}\n              motion={false}\n            />',
+      '<img\n              src="/icon-192.png"\n              alt=""\n              width={74}\n              height={74}\n              className="rounded-2xl"\n              data-rakazo-logo=""\n            />',
+    ],
+  ],
   "apps/desktop/package.json": [
     // Packaged apps pull the server images tagged with this version, so it names this fork's tag.
     [/^ {2}"version": "[^"]*",$/m, `  "version": "${brand.version}",`],
