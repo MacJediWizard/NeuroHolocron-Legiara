@@ -1,0 +1,6 @@
+# Layered after infra/compose/docker-compose.images.yml with RAKAZO_THEME=/theme/theme.json.
+# Paths resolve from infra/compose, the first file's folder.
+services:
+  web:
+    volumes:
+      - ../../fork/theme:/theme:ro

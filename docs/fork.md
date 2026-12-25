@@ -11,6 +11,8 @@ brand and the few patches in `fork/brand.mjs` applied; nothing else is changed b
 | `fork/brand.json`                   | Product name, app ids, domain, source repo, operator                  |
 | `fork/icon.png`                     | Master image every platform icon is generated from                    |
 | `fork/logo.mp4`                     | Animated logo the sign-in page shows (320px)                          |
+| `fork/theme/theme.json`             | MacJediWizard colors (black and red) in both appearances             |
+| `fork/deploy/docker-compose.theme.yml` | Mounts the theme in the web service; set `RAKAZO_THEME=/theme/theme.json` |
 | `fork/brand.mjs`                    | Rewrites upstream brand text across tracked files; `--check` verifies |
 | `fork/icons.mjs`                    | Writes every platform icon from `fork/icon.png`                       |
 | `fork/www/`                         | Templates for the paid support pages                                  |
