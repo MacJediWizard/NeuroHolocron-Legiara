@@ -107,8 +107,8 @@ const PATCHES = {
       'import { signInProviders } from "@rakazo/contracts";',
     ],
     [
-      'import {\n  Button,\n  Input,\n  InputOTP,\n  InputOTPGroup,\n  InputOTPSlot,\n  Label,\n  LogoAvatar,\n} from "@rakazo/ui-web";',
-      'import { Button, Input, InputOTP, InputOTPGroup, InputOTPSlot, Label } from "@rakazo/ui-web";',
+      'import { Button, Field, FieldGroup, FieldLabel, Input, Label, LogoAvatar } from "@rakazo/ui-web";',
+      'import { Button, Field, FieldGroup, FieldLabel, Input, Label } from "@rakazo/ui-web";',
     ],
     [
       '<LogoAvatar\n              size={74}\n              avatarValue={BOT_COLOR_LIST.find((color) => color.id === "orange")?.hex}\n              motion={false}\n            />',
