@@ -1,7 +1,7 @@
 name: Fork upstream sync
 
 # Each day, merges upstream Rakazo with fork/sync.sh and runs the brand and convention checks on
-# the result. With a FORK_SYNC_TOKEN secret (a fine-grained token with contents, issues, pull requests
+# the result. With a FORK_SYNC_TOKEN secret (a fine-grained token with contents, pull requests
 # and workflows write) it pushes a passing merge to the fork/upstream-sync branch and opens a
 # pull request for review; otherwise it reports in an issue. It never merges anything.
 
@@ -19,6 +19,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # gh would otherwise target the upstream remote's repository.
+  GH_REPO: ${{ github.repository }}
   BRANCH: fork/upstream-sync
   ISSUE_TITLE: Upstream Rakazo has changes this fork has not merged
 
@@ -83,7 +85,7 @@ jobs:
       - name: Report in an issue
         if: always() && steps.compare.outputs.behind != '0' && steps.pr.outputs.url == ''
         env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           BEHIND: ${{ steps.compare.outputs.behind }}
           UPSTREAM: ${{ steps.compare.outputs.upstream }}
           MERGE: ${{ steps.merge.outcome }}
@@ -109,7 +111,7 @@ jobs:
       - name: Close the report once in sync
         if: steps.compare.outputs.behind == '0'
         env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           for number in $(gh issue list --state open --search "\"$ISSUE_TITLE\" in:title" --json number --jq '.[].number'); do
             gh issue close "$number" --comment "Main contains upstream again."
