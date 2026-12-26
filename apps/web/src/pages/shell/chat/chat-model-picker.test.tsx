@@ -2,7 +2,7 @@
 
 import type { ChatModelChoice } from "@rakazo/core";
 import type { PopoverContent } from "@rakazo/ui-web/components/ui/popover";
-import type { ComponentProps, ReactNode } from "react";
+import type { ComponentProps } from "react";
 import { act, createElement } from "react";
 import type { Root } from "react-dom/client";
 import { createRoot } from "react-dom/client";
@@ -20,12 +20,6 @@ vi.mock("@rakazo/ui-web/components/ui/popover", async (importOriginal) => {
       return createElement(actual.PopoverContent, props);
     },
   };
-});
-
-vi.mock("@lingui/react/macro", () => {
-  const t = (parts: TemplateStringsArray, ...values: unknown[]) =>
-    parts.reduce((text, part, index) => `${text}${index > 0 ? values[index - 1] : ""}${part}`, "");
-  return { useLingui: () => ({ t }), Trans: ({ children }: { children: ReactNode }) => children };
 });
 
 /** Models of different families (`model-1a`, `model-2b`, ...), so none waits behind Show more. */
@@ -84,6 +78,20 @@ describe("ChatModelPicker", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
+  it("accepts keyboard selection when there is no search field", async () => {
+    const list = choices(2).slice(1);
+    render(list, list[0]!.key);
+    await act(async () => container.querySelector<HTMLButtonElement>("button#model")!.click());
+    await vi.waitFor(() => expect(document.activeElement?.closest("[cmdk-root]")).toBeTruthy());
+    const last = options().at(-1)!.getAttribute("aria-label");
+    for (const key of ["End", "Enter"]) {
+      act(() => {
+        document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      });
+    }
+    expect(onChange).toHaveBeenCalledWith(list.find((choice) => choice.label === last)!.key);
+  });
+
   it("lists a short list in the popover without a search box", () => {
     render(choices(9), "");
     expect(container.querySelector("select")).toBeNull();
@@ -109,6 +117,20 @@ describe("ChatModelPicker", () => {
     expect(marked[0]?.getAttribute("aria-describedby")).toBe(
       trigger.getAttribute("aria-describedby"),
     );
+  });
+
+  it("moves from the space default to a model with the keyboard", () => {
+    const list = choices(11);
+    render(list, "");
+    act(() => container.querySelector<HTMLButtonElement>("button#model")!.click());
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!;
+    const next = options()[1]!.getAttribute("aria-label");
+    for (const key of ["ArrowDown", "Enter"]) {
+      act(() => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      });
+    }
+    expect(onChange).toHaveBeenCalledWith(list.find((choice) => choice.label === next)!.key);
   });
 
   it("searches a long list by name or id and picks from it", () => {
@@ -137,6 +159,19 @@ describe("ChatModelPicker", () => {
     act(() => (options()[0] as HTMLElement).click());
     expect(onChange).toHaveBeenCalledExactlyOnceWith("openrouter::vendor/model-7g");
     expect(options()).toHaveLength(0);
+  });
+
+  it("keeps keyboard focus when a refresh shortens a filtered list", () => {
+    const list = choices(11).slice(1);
+    render(list, list[0]!.key);
+    act(() => container.querySelector<HTMLButtonElement>("button#model")!.click());
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!;
+    act(() => input.focus());
+    search("vendor/model-7");
+    render(list.slice(0, 3), list[0]!.key);
+    search("");
+    expect(document.activeElement?.closest("[cmdk-root]")).toBeTruthy();
+    expect(options()).toHaveLength(3);
   });
 
   it("starts unfiltered after its owner closes and reopens it", () => {

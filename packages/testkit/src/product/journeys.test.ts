@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runJobKey } from "@rakazo/adapter-kit";
@@ -64,7 +64,7 @@ describeJourneys("required product journeys", () => {
   let jobs: Awaited<ReturnType<typeof createApp>>["jobs"];
   let sandbox: Awaited<ReturnType<typeof createApp>>["sandbox"];
   const stamp = Date.now();
-  const dataDir = mkdtempSync(path.join(tmpdir(), "rakazo-journey-"));
+  let dataDir = "";
 
   /** Runs every action without a card, for journeys about something other than approvals. */
   async function runWithoutAsking(cookie: string) {
@@ -150,6 +150,7 @@ describeJourneys("required product journeys", () => {
   }
 
   beforeAll(async () => {
+    dataDir = mkdtempSync(path.join(tmpdir(), "rakazo-journey-"));
     const { createApp } = await import("@rakazo/api/app");
     const handles = await createApp({
       modelConnectionFetch: createModelConnectionFixtureFetch(listPiCatalog()),
@@ -171,7 +172,11 @@ describeJourneys("required product journeys", () => {
   });
 
   afterAll(async () => {
-    await stop?.();
+    try {
+      await stop?.();
+    } finally {
+      if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("computer updates preserve the workspace and reserve the shared computer until completion", async () => {
@@ -2203,7 +2208,6 @@ describeJourneys("required product journeys", () => {
         ownerStartedRun: true,
         messagingChannelRun: false,
         sourceMessage: null,
-        connectedPlugins: [],
       }).loadOwnerWords();
     };
     expect(await authorizationWords(helper.id)).toBe("run a subagent to summarize the venue notes");
@@ -2457,6 +2461,11 @@ describeJourneys("required product journeys", () => {
 
   it("13e: a subagent asks in the parent chat and executes only after its owner approves", async () => {
     const { cookie, bot, chat } = await newChief("Helper Approval");
+    await rpc(app, cookie, "approvalRules/set", {
+      effect: "require_approval",
+      matchKind: "tool",
+      matchValue: "web_fetch",
+    });
     await startHelper(cookie, bot.id, "fetch https://helper-approval.rakazo.test/venues");
     const helper = await waitForHelper(bot.id, "waiting_input");
     const snapshot = await rpc<ThreadSnapshot>(app, cookie, "threads/get", { botId: bot.id });
@@ -2522,6 +2531,11 @@ describeJourneys("required product journeys", () => {
 
   it("13e2: Stop dismisses a subagent's pending approval without executing it", async () => {
     const { cookie, bot } = await newChief("Helper Stop Approval");
+    await rpc(app, cookie, "approvalRules/set", {
+      effect: "require_approval",
+      matchKind: "tool",
+      matchValue: "web_fetch",
+    });
     await startHelper(cookie, bot.id, "fetch https://helper-stop.rakazo.test/venues");
     const helper = await waitForHelper(bot.id, "waiting_input");
     const snapshot = await rpc<Snap>(app, cookie, "threads/get", { botId: bot.id });
@@ -3226,10 +3240,19 @@ describeJourneys("required product journeys", () => {
 
     await sendGroupAndWait(app, ada, group.id, "@BotA hand this to Writer for the draft", botA.id);
     const handoffSnap = await rpc<Snap>(app, ada, "threads/get", { groupId: group.id });
+    const handoffAt = handoffSnap.messages.findIndex((message) =>
+      (message.blocks as Array<{ kind?: string }>).some((block) => block.kind === "handoff"),
+    );
+    expect(handoffAt).toBeGreaterThan(-1);
+    // What the bot wrote before handing off is its stage's result, posted ahead of the handoff.
     expect(
-      handoffSnap.messages.some((message) =>
-        (message.blocks as Array<{ kind?: string }>).some((block) => block.kind === "handoff"),
-      ),
+      handoffSnap.messages
+        .slice(0, handoffAt)
+        .some((message) =>
+          (message.blocks as Array<{ kind?: string; text?: string }>).some(
+            (block) => block.text === "handing this off in the group thread.",
+          ),
+        ),
     ).toBe(true);
 
     const groupAsk = await rpc<{ runId: string }>(app, ada, "threads/send", {
@@ -4801,7 +4824,6 @@ describeJourneys("required product journeys", () => {
       expect(card).toContain("Old length: 0 characters");
       expect(card).toContain("New length: 16 characters");
       expect(card).toContain("Plan the offsite");
-      expect(card).not.toContain("Always allow this tool");
       expect((await childState(scout.id)).instructions).toBe("");
       await answerAndSettle(cookie, chief.id, pending, "allow");
       const edited = await childState(scout.id);

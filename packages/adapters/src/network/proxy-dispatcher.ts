@@ -19,6 +19,33 @@ type TunnelRequest = { protocol: string; hostname: string };
 
 const tunnelRequest = new AsyncLocalStorage<TunnelRequest>();
 
+/**
+ * How long a connect to a host with several addresses gives each one before moving on. Node's
+ * default of 250 ms abandons every address that is slower, so on a link whose first packets after
+ * idle are slow the whole connect fails in well under a second, long before its own timeout.
+ */
+export const ADDRESS_ATTEMPT_TIMEOUT_MS = 2_000;
+
+/** Node's built-in fetch honors HTTP(S)_PROXY only when asked to. */
+function nodeFetchUsesEnvProxy(): boolean {
+  const flags = [...process.execArgv, ...(process.env.NODE_OPTIONS?.split(/\s+/) ?? [])];
+  return process.env.NODE_USE_ENV_PROXY === "1" || flags.includes("--use-env-proxy");
+}
+
+/** Sends where Node's own fetch would, with the per-address connect wait above. */
+export function createNodeFetchDispatcher(
+  responseTimeouts?: Pick<Agent.Options, "headersTimeout" | "bodyTimeout" | "allowH2">,
+): Dispatcher {
+  const options = {
+    // undici 8 enables HTTP/2 by default (`allowH2: true`); long-lived pooled SSE model streams
+    // fail with ERR_HTTP2_INVALID_SESSION when an upstream gateway closes an idle H2 session.
+    allowH2: false,
+    ...responseTimeouts,
+    connect: { autoSelectFamilyAttemptTimeout: ADDRESS_ATTEMPT_TIMEOUT_MS },
+  };
+  return nodeFetchUsesEnvProxy() ? new EnvHttpProxyAgent(options) : new Agent(options);
+}
+
 export function captureProxySettings() {
   const { env } = process;
   return {
@@ -50,7 +77,7 @@ export function createCheckedProxyDispatcher(
   resolve: ResolveHostname,
   validate: (addresses: ResolvedAddress[], hostname: string) => void,
   connectTimeout?: number,
-  responseTimeouts?: Pick<Agent.Options, "headersTimeout" | "bodyTimeout">,
+  responseTimeouts?: Pick<Agent.Options, "headersTimeout" | "bodyTimeout" | "allowH2">,
   pooled?: PooledProxyOptions,
 ): Dispatcher {
   const {
@@ -67,6 +94,7 @@ export function createCheckedProxyDispatcher(
   const connect = {
     ...(connectTimeout === undefined ? {} : { timeout: connectTimeout }),
     ...pooled?.tls,
+    autoSelectFamilyAttemptTimeout: ADDRESS_ATTEMPT_TIMEOUT_MS,
     lookup: createAddressCheckedLookup(resolve, validate),
   };
   const agentOptions = { ...responseTimeouts, ...pooled?.keepAlive, connect };

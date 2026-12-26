@@ -4,7 +4,7 @@
     "slug": "rakazo",
     "owner": "inbox-zero",
     "scheme": "rakazo",
-    "version": "1.0.22",
+    "version": "1.0.34",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
@@ -26,14 +26,14 @@
         "expo-audio",
         {
           "enableBackgroundPlayback": false,
-          "microphonePermission": "Legiara uses the microphone for voice calls with your bots."
+          "microphonePermission": "Legiara uses the microphone for voice calls and to record meetings, including while the screen is locked."
         }
       ],
       [
         "expo-speech-recognition",
         {
           "speechRecognitionPermission": "Legiara turns your speech into messages during voice calls.",
-          "microphonePermission": "Legiara uses the microphone for voice calls with your bots."
+          "microphonePermission": "Legiara uses the microphone for voice calls and to record meetings, including while the screen is locked."
         }
       ],
       "expo-localization",
@@ -64,7 +64,7 @@
         {
           "photosPermission": "Legiara uses your photo library so you can attach images to a bot message.",
           "cameraPermission": "Legiara uses the camera so you can attach photos to a bot message.",
-          "microphonePermission": "Legiara uses the microphone for voice calls with your bots."
+          "microphonePermission": "Legiara uses the microphone for voice calls and to record meetings, including while the screen is locked."
         }
       ],
       "./plugins/with-share-extension",
@@ -103,9 +103,11 @@
           }
         }
       ],
+      "./plugins/with-ios-text-cache",
       "./plugins/with-worklets-headers",
       "./plugins/with-lan-cleartext",
       "./plugins/with-android-no-gwp-asan",
+      "./plugins/with-android-gradle-perf",
       "./plugins/with-agent-notifications",
       "./plugins/with-app-intents",
       "./plugins/with-alternate-app-icons",
@@ -113,11 +115,14 @@
       "expo-apple-authentication"
     ],
     "locales": {
+      "ar": "./locales/ar.json",
       "de": "./locales/de.json",
       "es": "./locales/es.json",
       "fr": "./locales/fr.json",
       "he": "./locales/he.json",
       "hi": "./locales/hi.json",
+      "id": "./locales/id.json",
+      "it": "./locales/it.json",
       "ja": "./locales/ja.json",
       "ko": "./locales/ko.json",
       "nl": "./locales/nl.json",
@@ -126,6 +131,8 @@
       "ru": "./locales/ru.json",
       "th": "./locales/th.json",
       "tr": "./locales/tr.json",
+      "uk": "./locales/uk.json",
+      "vi": "./locales/vi.json",
       "zh-Hans": "./locales/zh-Hans.json",
       "zh-Hant": "./locales/zh-Hant.json"
     },
@@ -192,7 +199,10 @@
                 },
                 {
                   "targetName": "RakazoWidgets",
-                  "bundleIdentifier": "com.legiara.app.widgets"
+                  "bundleIdentifier": "com.legiara.app.widgets",
+                  "entitlements": {
+                    "com.apple.security.application-groups": ["group.com.legiara.app"]
+                  }
                 },
                 {
                   "targetName": "expo-sharing-extension",

@@ -1,0 +1,11 @@
+{
+  "ios": {
+    "NSCameraUsageDescription": "Legiara usa la fotocamera per permetterti di allegare foto a un messaggio per un bot.",
+    "NSPhotoLibraryUsageDescription": "Legiara usa la tua libreria foto per permetterti di allegare immagini a un messaggio per un bot.",
+    "NSPhotoLibraryAddUsageDescription": "Legiara salva nella tua libreria foto le foto e i video che scarichi da Artefatti.",
+    "NSLocalNetworkUsageDescription": "Legiara si connette a un server Legiara self-hosted sulla tua rete locale.",
+    "NSMicrophoneUsageDescription": "Legiara usa il microfono per le chiamate vocali con i tuoi bot.",
+    "NSSpeechRecognitionUsageDescription": "Legiara trasforma ciò che dici in messaggi durante le chiamate vocali.",
+    "NSFaceIDUsageDescription": "Consenti a Legiara di accedere ai dati biometrici di Face ID."
+  }
+}

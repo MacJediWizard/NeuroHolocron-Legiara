@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import { flush } from "@rakazo/core/test-async";
+import type { AuthCapabilities } from "@rakazo/contracts";
+import { deferred, flush } from "@rakazo/core/test-async";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 
 interface SessionState {
@@ -14,19 +16,14 @@ interface SessionState {
 
 const signedIn: SessionState = { isPending: false, data: { user: { id: "user-1" } }, error: null };
 const capability = vi.hoisted(() => ({
-  enabled: false,
-  boardLoaded: vi.fn(),
   screen: vi.fn(async () => ({ ok: true })),
   session: null as SessionState | null,
   authMounts: 0,
+  fetchAuthCapabilities: vi.fn<() => Promise<AuthCapabilities>>(),
   syncCallIdentity: vi.fn(),
 }));
-vi.mock("@lingui/react/macro", () => ({
-  Trans: ({ children }: { children: ReactNode }) => children,
-  useLingui: () => ({ t: (parts: TemplateStringsArray) => parts.join("") }),
-}));
 vi.mock("./lib/bootstrap", () => ({
-  getLabs: () => (capability.enabled ? ["board"] : []),
+  getLabs: () => [],
   subscribeLabs: () => () => {},
 }));
 vi.mock("./lib/auth/auth", () => ({
@@ -45,12 +42,26 @@ vi.mock("./pages/auth/Auth", async () => {
     },
   };
 });
+vi.mock("./lib/auth/auth-capabilities", () => ({
+  fetchAuthCapabilities: capability.fetchAuthCapabilities,
+}));
 vi.mock("./lib/calls/call-session", () => ({ syncCallIdentity: capability.syncCallIdentity }));
 vi.mock("./lib/preferences/remote-images-preference", () => ({
   remoteImagesPreference: { use: () => false },
 }));
 vi.mock("./lib/platform/performance", () => ({ markOnce: () => {}, markAfterPaint: () => {} }));
-vi.mock("./lib/query/rpc", () => ({ rpc: { analytics: { screen: capability.screen } } }));
+vi.mock("./lib/query/rpc", () => {
+  const rpc = {
+    analytics: { screen: capability.screen },
+    collections: { list: vi.fn(async () => []) },
+  };
+  return {
+    createSpaceRpc: () => rpc,
+    rpc,
+    rpcForSpace: () => rpc,
+    selectedSpaceId: () => null,
+  };
+});
 vi.mock("./components/billing/SubscriptionGate", () => ({
   SubscriptionGate: ({ children }: { children: ReactNode }) => children,
 }));
@@ -62,16 +73,27 @@ vi.mock("./components/call/CallLayout", async () => {
 vi.mock("./components/messages/markdown-link-prompt", () => ({
   MarkdownLinkPrompt: ({ children }: { children: ReactNode }) => children,
 }));
-vi.mock("./pages/space/Board", () => {
-  capability.boardLoaded();
-  return { BoardPage: () => <div>Board page</div> };
-});
 vi.mock("./pages/integrations/IntegrationSetup", () => ({ IntegrationSetupPage: () => null }));
 vi.mock("./pages/integrations/McpOAuthCallback", () => ({
   McpOAuthCallbackPage: () => <div>MCP callback</div>,
 }));
 
-import { App } from "./App";
+vi.mock("./pages/PageAppPage", () => ({
+  default: ({ printOnly }: { printOnly: boolean }) => (printOnly ? "Print view" : "Page view"),
+}));
+
+import { App as RawApp } from "./App";
+
+function App() {
+  const [client] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  return (
+    <QueryClientProvider client={client}>
+      <RawApp />
+    </QueryClientProvider>
+  );
+}
 
 it.each([
   signedIn,
@@ -107,33 +129,6 @@ it.each([
   },
 );
 
-it("loads the board chunk only after bootstrap enables the route", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  const render = () => (
-    <MemoryRouter initialEntries={["/app/board"]}>
-      <App />
-    </MemoryRouter>
-  );
-  try {
-    await act(async () => root.render(render()));
-    expect(container.textContent).toBe("Shell");
-    expect(capability.screen).toHaveBeenCalledExactlyOnceWith({ screen: "board", surface: "web" });
-    expect(capability.boardLoaded).not.toHaveBeenCalled();
-    capability.enabled = true;
-    await act(async () => {
-      root.render(render());
-      await flush();
-    });
-    expect(capability.boardLoaded).toHaveBeenCalledOnce();
-    expect(container.textContent).toBe("Board page");
-  } finally {
-    await act(async () => root.unmount());
-    vi.unstubAllGlobals();
-  }
-});
-
 it.each([
   ["hands a mobile sign-in back to the app", "mobile-session-1", "MCP callback"],
   ["sends a signed-out browser sign-in to sign in first", "session-1", "Auth in"],
@@ -157,6 +152,53 @@ it.each([
     vi.unstubAllGlobals();
   }
 });
+
+it.each([
+  ["/?next=%2Fintegrations%2Fsetup", false, "/sign-in?next=%2Fintegrations%2Fsetup"],
+  ["/redeem/example", false, "/sign-in?next=%2Fredeem%2Fexample"],
+  ["/", true, "/sign-up"],
+])(
+  "routes a first visit to %s with registration open=%s",
+  async (entry, registrationOpen, target) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    localStorage.clear();
+    capability.session = { isPending: false, data: null, error: null };
+    const lookup = deferred<AuthCapabilities>();
+    capability.fetchAuthCapabilities.mockReturnValue(lookup.promise);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    function CurrentUrl() {
+      const { pathname, search } = useLocation();
+      return <output>{pathname + search}</output>;
+    }
+    try {
+      await act(async () =>
+        root.render(
+          <MemoryRouter initialEntries={[entry]}>
+            <CurrentUrl />
+            <App />
+          </MemoryRouter>,
+        ),
+      );
+      expect(container.querySelector("output")?.textContent).toBe(entry);
+      await act(async () =>
+        lookup.resolve({
+          sso: null,
+          passwordAuth: true,
+          passwordReset: false,
+          resetUrl: null,
+          registrationOpen,
+        }),
+      );
+      expect(container.querySelector("output")?.textContent).toBe(target);
+    } finally {
+      await act(async () => root.unmount());
+      capability.session = null;
+      capability.fetchAuthCapabilities.mockReset();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it("keeps the sign-in page mounted while a signed-out session refetches", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -243,6 +285,31 @@ it("tells the call session who is signed in, without counting an unreachable loo
     expect(capability.syncCallIdentity).toHaveBeenLastCalledWith(null);
   } finally {
     capability.session = null;
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  ["/page/sample/print/", "Print view"],
+  ["/page/sample/PRINT", "Print view"],
+  ["/page/print", "Page view"],
+  ["/page/email", "Page view"],
+  ["/page/sample/print/email/", "Print view"],
+])("uses the matched page view for %s", async (entry, expected) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <MemoryRouter initialEntries={[entry]}>
+          <App />
+        </MemoryRouter>,
+      ),
+    );
+    await vi.waitFor(() => expect(container.textContent).toBe(expected));
+  } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
   }

@@ -1,5 +1,12 @@
-import type { AdapterContext, ArtifactStore, JobPublisher } from "@rakazo/adapter-kit";
+import type {
+  AdapterContext,
+  ArtifactStore,
+  GeneratedMedia,
+  JobPublisher,
+} from "@rakazo/adapter-kit";
 import { mediaPollJob } from "@rakazo/adapter-kit";
+import type { MediaJobStatus } from "@rakazo/core";
+import { mediaJobStatusSources } from "@rakazo/core";
 import type { Prisma, PrismaClient, ThreadEvents } from "@rakazo/db";
 import { chargeMedia } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
@@ -7,6 +14,7 @@ import { persistMessageInTransaction } from "../runs/assembly/run-messages.js";
 import { wakeRun } from "../runs/wakeups/wake-run.js";
 import { mediaVideoWakePrompt } from "../runs/wakeups/wakes.prompt.js";
 import { attachWorkspaceFileToThread } from "../storage/thread-artifacts.js";
+import { GENERATED_VIDEO_MAX_BYTES } from "./media-generation-provider.js";
 import type { StoredMediaCharge } from "./media-generation-tools.js";
 import { generateMediaFromTool, MEDIA_JOB_KIND } from "./media-generation-tools.js";
 import type { MediaSourceDeps } from "./media-sources.js";
@@ -22,7 +30,7 @@ const ABANDONED_POLL_LOCK_MS = 10 * 60_000;
 const ERROR_GRACE_MS = 15 * 60_000;
 /** Longer than the widest poll interval, so a job left this long lost its scheduled poll. */
 const STALLED_MS = 10 * 60_000;
-const PENDING_STATUSES = ["media_pending", "media_polling"];
+const PENDING_STATUSES: MediaJobStatus[] = ["media_pending", "media_polling"];
 /** Images share the job kind but finish within their turn; only videos are polled. */
 const VIDEO_JOB = { kind: MEDIA_JOB_KIND, request: { path: ["tool"], equals: "generate_video" } };
 
@@ -73,7 +81,7 @@ export function mediaDelivery(
 ) {
   return {
     attach: (
-      output: { bytes: Uint8Array },
+      output: GeneratedMedia,
       fileName: string,
       job: {
         id: string;
@@ -86,7 +94,8 @@ export function mediaDelivery(
         {
           prisma: deps.prisma,
           artifacts: deps.artifacts,
-          maxUploadSizeBytes: deps.maxUploadSizeBytes,
+          maxUploadSizeBytes:
+            output.mimeType === "video/mp4" ? GENERATED_VIDEO_MAX_BYTES : deps.maxUploadSizeBytes,
           events: deps.events,
         },
         {
@@ -125,7 +134,7 @@ export function mediaDelivery(
         // Commit completion with the message so a restarted poll cannot post twice, and a job
         // closed meanwhile is never posted.
         const claimed = await tx.externalEffect.updateMany({
-          where: { id: jobId, status: "media_polling" },
+          where: { id: jobId, status: mediaJobStatusSources("media_completed") },
           data: {
             status: "media_completed",
             result: { provider: options.providerId, artifactId },
@@ -214,7 +223,7 @@ export async function pollMediaVideo(deps: MediaVideoDeps, payload: { jobId: str
   if (!job) return;
   const { thread, ...run } = job.run;
   const source = readMediaJobSource(job);
-  const provider = source && (await mediaVideoProviderForSource(deps, run.userId, source));
+  const provider = source && (await mediaVideoProviderForSource(deps, run, source));
   // A hosted job waits for the deployment to offer video again; one whose connection is gone
   // or whose source is unreadable can never finish, so it is reported failed below.
   const lost = !provider?.capabilities.video;

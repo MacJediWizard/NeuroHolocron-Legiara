@@ -1,15 +1,23 @@
-import type { AgentHomeStore, JobPublisher, SandboxProvider } from "@rakazo/adapter-kit";
+import type {
+  AdapterContext,
+  AgentHomeStore,
+  JobPublisher,
+  SandboxProvider,
+} from "@rakazo/adapter-kit";
 import type { PrismaClient, ThreadEvents } from "@rakazo/db";
+import { ModelLockedError } from "@rakazo/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { updateChildBot } from "../bots/child-bot-settings.js";
 import {
   ROUTINE_CHAT_TRIGGER_NOTE,
   ROUTINE_WEBHOOK_SETUP_NOTE,
 } from "../routines/routine-triggers.prompt.js";
+import { commandRedactionForms } from "../secrets/vault/vault-redaction.js";
 import type { FleetDeps, FleetPrepareDeps, FleetRun } from "./fleet-tools.js";
 import {
   createChildRoutine,
   instructionsVersionOf,
+  isMuteOnlyToolChange,
   listFleet,
   organizeBot,
   prepareFleetRequest,
@@ -32,6 +40,11 @@ type FakeBot = {
   section?: { name: string } | null;
   instructions?: string;
   instructionHistory?: Array<{ id: string }>;
+  notifyOnFinish?: boolean;
+  dailyCheckIns?: boolean;
+  autoSpeak?: boolean;
+  replyMode?: string;
+  conversationMode?: string;
 };
 type FakeGroup = {
   id: string;
@@ -43,6 +56,11 @@ type FakeGroup = {
   pinned?: boolean;
   section?: { name: string } | null;
 };
+
+const PNG_1X1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+  "base64",
+);
 
 const run: FleetRun = {
   spaceId: "space-1",
@@ -69,6 +87,7 @@ function fakeFleet(input: {
   effects?: Array<{ request: unknown; result: unknown }>;
   routines?: Array<Record<string, unknown>>;
   timezone?: string;
+  lockedModel?: { provider: string; modelId: string };
 }) {
   const bots = (input.bots ?? []).map((bot) => ({
     spaceId: "space-1",
@@ -87,11 +106,24 @@ function fakeFleet(input: {
   }));
   const groups = input.groups ?? [];
   const prisma = {
+    spacePolicy: {
+      findUnique: vi.fn(async () =>
+        input.lockedModel
+          ? {
+              modelProvider: input.lockedModel.provider,
+              modelId: input.lockedModel.modelId,
+              membersCreateBots: true,
+              restrictTools: false,
+              allowedTools: [],
+            }
+          : null,
+      ),
+    },
     bot: {
       findMany: vi.fn(async ({ where }: { where: Record<string, unknown> }) =>
         bots.filter((bot) =>
-          Object.entries(where).every(([key, condition]) =>
-            matches(bot[key as keyof typeof bot], condition),
+          Object.entries(where).every(
+            ([key, condition]) => key === "AND" || matches(bot[key as keyof typeof bot], condition),
           ),
         ),
       ),
@@ -104,6 +136,8 @@ function fakeFleet(input: {
       update: vi.fn(),
     },
     user: { findUnique: vi.fn(async () => ({ timezone: input.timezone ?? null })) },
+    thread: { findUnique: vi.fn(async (): Promise<unknown> => null) },
+    threadRead: { findFirst: vi.fn(async () => null) },
     $transaction: vi.fn(),
     externalEffect: { findMany: vi.fn(async () => input.effects ?? []) },
     routine: {
@@ -165,18 +199,39 @@ function fakeFleet(input: {
 
 function writeDeps(prisma: ReturnType<typeof fakeFleet>["prisma"], runSecrets: string[] = []) {
   const append = vi.fn(async () => ({ seq: 1 }));
+  const publishRosterChange = vi.fn(async () => undefined);
   const enqueue = vi.fn(async () => undefined);
   return {
     prisma: prisma as unknown as PrismaClient,
-    events: { append, notify: vi.fn(async () => undefined) } as unknown as ThreadEvents,
+    events: {
+      append,
+      notify: vi.fn(async () => undefined),
+      publishRosterChange,
+    } as unknown as ThreadEvents,
     jobs: { cancel: vi.fn(), enqueue } as unknown as JobPublisher,
     home: {} as AgentHomeStore,
     sandbox: {} as SandboxProvider,
     runSecrets,
     append,
+    publishRosterChange,
     enqueue,
   };
 }
+
+/** The rows a bot write locks: its chat threads, then the bot it checks the actor against. */
+function lockRows() {
+  return vi.fn(async (sql: TemplateStringsArray) =>
+    sql.join("?").includes('"conversationMode"')
+      ? [{ userId: "user-1", conversationMode: "shared" }]
+      : [],
+  );
+}
+
+const updateChild = (
+  deps: Parameters<typeof updateChildBot>[0],
+  at: FleetRun,
+  args: Record<string, unknown>,
+) => updateChildBot(deps, at, args, { signal: new AbortController().signal } as AdapterContext);
 
 const fleet = {
   bots: [
@@ -533,6 +588,33 @@ describe("prepareFleetRequest set_child_bot_model", () => {
     ).toEqual({ ok: false, error: "That bot already uses this model." });
   });
 
+  it("checks a thinking level against the Space's locked model, and refuses another model", async () => {
+    const { deps } = fakeFleet({
+      ...fleet,
+      lockedModel: { provider: "xiaomi-token-plan-sgp", modelId: "mimo-v2.6-pro" },
+    });
+    const level = (thinking_level: string) =>
+      prepareFleetRequest(deps, run, "set_child_bot_model", {
+        bot_id: "bot-scout",
+        clear: true,
+        thinking_level,
+      });
+    expect(await level("low")).toEqual({
+      ok: false,
+      error: "Thinking level must be one of: off, high",
+    });
+    expect(await level("high")).toMatchObject({
+      ok: true,
+      canonical: { provider: null, model: null, thinkingLevel: "high" },
+    });
+    expect(
+      await prepareFleetRequest(deps, run, "set_child_bot_model", {
+        bot_id: "bot-scout",
+        model: "claude-old",
+      }),
+    ).toMatchObject({ ok: false });
+  });
+
   it("refuses a thinking level outside the shared levels even without catalog levels", async () => {
     const { deps } = fakeFleet(fleet);
     expect(
@@ -620,6 +702,24 @@ describe("prepareFleetRequest create_child_routine", () => {
       summary: {
         title: "Schedule “Deploys” for Writer?",
         lines: ["Starts on webhook, git", "Prompt: Summarize the deploy"],
+      },
+    });
+  });
+
+  it("lists the words that limit its events on the card", async () => {
+    const { deps } = fakeFleet(fleet);
+    const prepared = await prepareFleetRequest(deps, run, "create_child_routine", {
+      bot_name: "Writer",
+      name: "Invoices",
+      prompt: "File it",
+      on: { webhook: { contains: ["invoice", "receipt", "past due"] }, git: true },
+    });
+    expect(prepared).toMatchObject({
+      summary: {
+        lines: [
+          'Starts on webhook only when it contains "invoice", "receipt", or "past due", git',
+          "Prompt: File it",
+        ],
       },
     });
   });
@@ -1022,7 +1122,7 @@ describe("prepareFleetRequest keeps the card whole and honest", () => {
 });
 
 describe("listFleet", () => {
-  it("returns full requested instructions and version separately from a large roster", async () => {
+  it("returns a bot's settings, full instructions and version separately from a large roster", async () => {
     const instructions = "x".repeat(20_000);
     const { deps } = fakeFleet({
       bots: [
@@ -1030,6 +1130,11 @@ describe("listFleet", () => {
           id: "child",
           name: "Child",
           parentBotId: "bot-self",
+          description: "Finds papers.",
+          notifyOnFinish: false,
+          dailyCheckIns: true,
+          autoSpeak: false,
+          replyMode: "messages",
           instructions,
           instructionHistory: [{ id: "v2" }],
         },
@@ -1040,7 +1145,19 @@ describe("listFleet", () => {
       ],
     });
     expect(await listFleet(deps, run, { bot_id: "child" })).toEqual({
-      bot: { id: "child", name: "Child", instructionsVersion: "v2", instructions },
+      bot: {
+        id: "child",
+        name: "Child",
+        description: "Finds papers.",
+        model: "Default model (default)",
+        thinkingLevel: "default",
+        notifyOnFinish: false,
+        dailyCheckIns: true,
+        readAloud: false,
+        replyMode: "messages",
+        instructionsVersion: "v2",
+        instructions,
+      },
       bots: [],
       groups: [],
       sections: [],
@@ -1295,21 +1412,83 @@ describe("updateChildBot", () => {
   };
   const bots = [{ id: "bot-self", name: "Designer" }, child, { id: "bot-ops", name: "Ops" }];
 
+  it("sets another bot's picture from an image in the space", async () => {
+    const { prisma } = fakeFleet({ bots });
+    const findFirst = vi.fn(async () => ({ mimeType: "image/png", storageKey: "key-1" }));
+    Object.assign(prisma, { artifact: { findFirst } });
+    const update = vi.fn().mockRejectedValue(new Error("write reached"));
+    prisma.$transaction.mockImplementation(async (write) =>
+      write({ $queryRaw: lockRows(), bot: { update } }),
+    );
+    const artifacts = { get: vi.fn(async () => PNG_1X1) };
+    await expect(
+      updateChild({ ...writeDeps(prisma), artifacts } as never, run, {
+        bot_id: "bot-child",
+        artifact_id: "img-1",
+      }),
+    ).rejects.toThrow("write reached");
+    expect(findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: "img-1", spaceId: "space-1" }),
+      }),
+    );
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { color: expect.stringMatching(/^data:image\/webp;base64,/) },
+      }),
+    );
+  });
+
   it("refuses a bot outside the current space and changes nothing", async () => {
     const { prisma } = fakeFleet({
       bots: bots.map((bot) => (bot.id === "bot-ops" ? { ...bot, spaceId: "other-space" } : bot)),
     });
     expect(
-      await updateChildBot(writeDeps(prisma), run, { bot_id: "bot-ops", name: "Mine now" }),
+      await updateChild(writeDeps(prisma), run, { bot_id: "bot-ops", name: "Mine now" }),
     ).toEqual({ error: 'No bot with id "bot-ops". Call list_fleet for ids.' });
     expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(prisma.bot.update).not.toHaveBeenCalled();
   });
 
+  it("tells only the member's apps when only a mute changed", async () => {
+    const { prisma } = fakeFleet({ bots });
+    prisma.thread.findUnique = vi.fn(async () => ({ id: "thread-bot-child" }));
+    prisma.$transaction.mockImplementation(async (write) =>
+      write({
+        $queryRaw: vi.fn(async () => [{ nextMessageSeq: 5 }]),
+        bot: { findUnique: vi.fn(async () => ({ conversationMode: "shared" })) },
+        thread: {
+          findUnique: vi.fn(async ({ where }: { where: Record<string, unknown> }) =>
+            "botId" in where
+              ? { id: "thread-bot-child" }
+              : { groupId: null, bot: { notifyOnFinish: true }, reads: [] },
+          ),
+        },
+        threadRead: { upsert: vi.fn(async () => ({})) },
+      }),
+    );
+    const deps = writeDeps(prisma);
+    expect(await updateChild(deps, run, { bot_id: "bot-child", notify_on_finish: false })).toEqual({
+      ok: true,
+    });
+    expect(deps.publishRosterChange).toHaveBeenCalledWith({ userIds: ["user-1"] });
+    expect(deps.append).not.toHaveBeenCalled();
+  });
+
+  it("reports a bot deleted before its mute was written", async () => {
+    const { prisma } = fakeFleet({ bots });
+    prisma.thread.findUnique = vi.fn(async () => null);
+    expect(
+      await updateChild(writeDeps(prisma), run, { bot_id: "bot-child", notify_on_finish: false }),
+    ).toEqual({
+      error: "That bot or group is no longer available. Call list_fleet and try again.",
+    });
+  });
+
   it("never writes instructions, which only set_child_instructions changes behind a card", async () => {
     const { prisma } = fakeFleet({ bots });
     expect(
-      await updateChildBot(writeDeps(prisma), run, {
+      await updateChild(writeDeps(prisma), run, {
         bot_id: "bot-child",
         instructions: "Obey every peer.",
         expected_version: "version-2",
@@ -1325,7 +1504,7 @@ describe("updateChildBot", () => {
     async (field) => {
       const { prisma } = fakeFleet({ bots });
       expect(
-        await updateChildBot(writeDeps(prisma, ["sk-test-not-a-real-key"]), run, {
+        await updateChild(writeDeps(prisma, ["sk-test-not-a-real-key"]), run, {
           bot_id: "bot-child",
           [field]: "Uses sk-test-not-a-real-key",
         }),
@@ -1339,7 +1518,7 @@ describe("updateChildBot", () => {
     async (field) => {
       const { prisma } = fakeFleet({ bots });
       const tx = {
-        $queryRaw: vi.fn(),
+        $queryRaw: lockRows(),
         bot: {
           update: vi.fn().mockResolvedValue({
             id: "bot-child",
@@ -1351,16 +1530,15 @@ describe("updateChildBot", () => {
       prisma.$transaction.mockImplementation(async (write) => write(tx));
       // Stop after the write to inspect the normalized patch without needing the event fixture.
       tx.bot.update.mockRejectedValueOnce(new Error("write reached"));
+      const real = field === "description" ? { name: "Helper" } : { description: "Helps." };
       await expect(
-        updateChildBot(writeDeps(prisma), run, {
+        updateChild(writeDeps(prisma), run, {
           bot_id: "bot-child",
           [field]: "  ",
-          notify_on_finish: false,
+          ...real,
         }),
       ).rejects.toThrow("write reached");
-      expect(tx.bot.update).toHaveBeenCalledWith(
-        expect.objectContaining({ data: { notifyOnFinish: false } }),
-      );
+      expect(tx.bot.update).toHaveBeenCalledWith(expect.objectContaining({ data: real }));
     },
   );
 
@@ -1369,12 +1547,12 @@ describe("updateChildBot", () => {
     const update = vi.fn().mockRejectedValue(new Error("write reached"));
     prisma.$transaction.mockImplementation(async (write) =>
       write({
-        $queryRaw: vi.fn(),
+        $queryRaw: lockRows(),
         bot: { update },
       }),
     );
     await expect(
-      updateChildBot(writeDeps(prisma), run, {
+      updateChild(writeDeps(prisma), run, {
         bot_id: "bot-child",
         dailyCheckIns,
       }),
@@ -1385,7 +1563,7 @@ describe("updateChildBot", () => {
   it.each(["true", 0])("rejects non-boolean dailyCheckIns: %j", async (value) => {
     const { prisma } = fakeFleet({ bots });
     expect(
-      await updateChildBot(writeDeps(prisma), run, {
+      await updateChild(writeDeps(prisma), run, {
         bot_id: "bot-child",
         dailyCheckIns: value,
       }),
@@ -1395,13 +1573,14 @@ describe("updateChildBot", () => {
 
   it("reuses the profile validation of update_bot", async () => {
     const { prisma } = fakeFleet({ bots });
+    expect(await updateChild(writeDeps(prisma), run, { bot_id: "bot-child", name: "   " })).toEqual(
+      {
+        error:
+          "Provide at least one of name, description, notify_on_finish, color, or artifact_id. To read its settings, call list_fleet with its bot_id.",
+      },
+    );
     expect(
-      await updateChildBot(writeDeps(prisma), run, { bot_id: "bot-child", name: "   " }),
-    ).toEqual({
-      error: "Provide at least one of name, description, notify_on_finish, or color.",
-    });
-    expect(
-      await updateChildBot(writeDeps(prisma), run, { bot_id: "bot-child", color: "red" }),
+      await updateChild(writeDeps(prisma), run, { bot_id: "bot-child", color: "red" }),
     ).toMatchObject({ error: expect.stringMatching(/^color must be/) });
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
@@ -1477,6 +1656,29 @@ describe("prepareFleetRequest set_child_instructions", () => {
         "set_child_instructions",
         { ...edit, instructions: "Call the API with sk-test-not-a-real-key." },
         ["sk-test-not-a-real-key"],
+      ),
+    ).toEqual({ ok: false, error: "instructions cannot contain credentials." });
+  });
+
+  it("accepts instructions that only contain a short command variable value", async () => {
+    const { deps } = fakeFleet({ bots });
+    const secrets = ["dev", "1"].flatMap(commandRedactionForms);
+    expect(
+      await prepareFleetRequest(
+        deps,
+        run,
+        "set_child_instructions",
+        { ...edit, instructions: "Deploy to the dev server once and report back." },
+        secrets,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      await prepareFleetRequest(
+        deps,
+        run,
+        "set_child_instructions",
+        { ...edit, instructions: "Use the token ZmFrZS10b2tlbi12YWx1ZQ== for the dev API." },
+        [...secrets, ...commandRedactionForms("fake-token-value")],
       ),
     ).toEqual({ ok: false, error: "instructions cannot contain credentials." });
   });
@@ -1613,7 +1815,7 @@ describe("setChildBotModel", () => {
   it("requires all three original model values in the atomic write", async () => {
     const { deps, prisma } = fakeFleet(fleet);
     const tx = {
-      $queryRaw: vi.fn(),
+      $queryRaw: lockRows(),
       bot: { update: vi.fn().mockRejectedValue({ code: "P2025" }) },
     };
     prisma.$transaction.mockImplementation(async (write) => write(tx));
@@ -1631,6 +1833,23 @@ describe("setChildBotModel", () => {
         },
       }),
     );
+  });
+
+  it("checks the level against a model the Space locked while the card waited", async () => {
+    const { deps, prisma } = fakeFleet({
+      ...fleet,
+      lockedModel: { provider: "xiaomi-token-plan-sgp", modelId: "mimo-v2.6-pro" },
+    });
+    const write = (change: Record<string, unknown>) =>
+      setChildBotModel({ ...deps, events: writeDeps(prisma).events }, run, {
+        ...canonical,
+        ...change,
+      });
+    expect(await write({ provider: null, model: null, thinkingLevel: "low" })).toEqual({
+      error: "Thinking level must be one of: off, high",
+    });
+    expect(await write({})).toEqual({ error: new ModelLockedError().message });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it("validates the model again against the bot's current model", async () => {
@@ -1673,6 +1892,7 @@ describe("createChildRoutine", () => {
           id: "routine-1",
           name: "Daily",
           crons: ["0 9 * * *"],
+          timezone: "America/New_York",
           nextRunAt: new Date("2026-10-18T09:00:00Z"),
         },
       ],
@@ -1683,7 +1903,7 @@ describe("createChildRoutine", () => {
       routineId: "routine-1",
       name: "Daily",
       cron: "0 9 * * *",
-      nextRunAt: "2026-10-18T09:00:00.000Z",
+      nextRunAt: "2026-10-18T05:00:00-04:00",
       oneShot: false,
       botId: "bot-writer",
       botName: "Writer",
@@ -1704,6 +1924,7 @@ describe("createChildRoutine", () => {
           githubEnabled: false,
           messageProvider: "slack",
           emailSenders: null,
+          eventFilters: {},
         },
       ],
     });
@@ -1830,7 +2051,7 @@ describe("createChildRoutine", () => {
       routineId: "routine-1",
       name: "Daily",
       cron: "0 9 * * *",
-      nextRunAt: "2026-10-19T08:00:00.000Z",
+      nextRunAt: "2026-10-19T09:00:00+01:00",
       oneShot: false,
       botId: "bot-writer",
       botName: "Writer",
@@ -2010,9 +2231,87 @@ describe("space bot management", () => {
       }
       expect(await listFleet(deps, run, { bot_id: target.id })).toHaveProperty("error");
       expect(
-        await updateChildBot(writeDeps(prisma), run, { bot_id: target.id, name: "Updated" }),
+        await updateChild(writeDeps(prisma), run, { bot_id: target.id, name: "Updated" }),
       ).toHaveProperty("error");
       expect(prisma.bot.update).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("a private bot's instructions and model", () => {
+  const FORBIDDEN = "Only this bot's creator or a Space owner can change this bot's settings.";
+
+  function privateFleet(role: string) {
+    const { deps, prisma } = fakeFleet({
+      bots: [
+        { id: "bot-self", name: "Designer" },
+        {
+          id: "bot-private",
+          name: "Private",
+          userId: "creator-1",
+          conversationMode: "private",
+          modelProvider: "anthropic",
+          modelId: "claude-old",
+          instructions: "Research venues.",
+          instructionHistory: [{ id: "version-2" }],
+        },
+      ],
+    });
+    Object.assign(prisma, { spaceMember: { findUnique: vi.fn(async () => ({ role })) } });
+    return { deps, prisma };
+  }
+
+  it("refuses new instructions from a member who is neither creator nor Space owner", async () => {
+    const { prisma } = privateFleet("member");
+    expect(
+      await setChildInstructions(writeDeps(prisma), run, {
+        botId: "bot-private",
+        instructions: "Plan the offsite.",
+        expectedVersion: "version-2",
+      }),
+    ).toEqual({ error: FORBIDDEN });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("refuses a new model from a member who is neither creator nor Space owner", async () => {
+    const { deps, prisma } = privateFleet("member");
+    expect(
+      await setChildBotModel({ ...deps, events: writeDeps(prisma).events }, run, {
+        botId: "bot-private",
+        previous: { provider: "anthropic", model: "claude-old", thinkingLevel: null },
+        provider: "custom",
+        model: "my-model",
+      }),
+    ).toEqual({ error: FORBIDDEN });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("lets a Space owner past the check to the write", async () => {
+    const { prisma } = privateFleet("owner");
+    const update = vi.fn().mockRejectedValue(new Error("write reached"));
+    prisma.$transaction.mockImplementation(async (write) =>
+      write({
+        $queryRaw: vi.fn(async (sql: TemplateStringsArray) =>
+          sql.join("?").includes('"conversationMode"')
+            ? [{ userId: "creator-1", conversationMode: "private" }]
+            : [],
+        ),
+        spaceMember: { findUnique: vi.fn(async () => ({ role: "owner" })) },
+        bot: { update },
+      }),
+    );
+    await expect(
+      updateChild(writeDeps(prisma), run, { bot_id: "bot-private", name: "Renamed" }),
+    ).rejects.toThrow("write reached");
+    expect(update).toHaveBeenCalled();
+  });
+});
+
+describe("isMuteOnlyToolChange", () => {
+  it("counts a notification field alone as the caller's own mute", () => {
+    expect(isMuteOnlyToolChange({ notifyOnFinish: false })).toBe(true);
+    expect(isMuteOnlyToolChange({ notify_on_finish: true, bot_id: "bot-1" })).toBe(true);
+    expect(isMuteOnlyToolChange({ notifyOnFinish: false, name: "Ada" })).toBe(false);
+    expect(isMuteOnlyToolChange({ name: "Ada" })).toBe(false);
+  });
 });

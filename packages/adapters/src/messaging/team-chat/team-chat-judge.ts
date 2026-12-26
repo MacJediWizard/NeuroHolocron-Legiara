@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentRunModel, AgentRuntime, SecretStore } from "@rakazo/adapter-kit";
 import { redactSecrets, savedThinkingLevel } from "@rakazo/core";
 import type { PrismaClient } from "@rakazo/db";
-import { findModelCredential, recordUsage } from "@rakazo/db";
+import { findModelCredential, findModelCredentialById, recordUsage } from "@rakazo/db";
 import { getLogger } from "@rakazo/logging";
 import {
   approvedModelCreditOffering,
@@ -11,9 +11,10 @@ import {
 import { approvedModelCreditMaterial } from "../../model-credits/routing.js";
 import { hostedModelCreditObserver } from "../../models/credits/model-credit-observer.js";
 import {
-  loadAdminDeploymentModelKey,
+  loadAdminDeploymentConnection,
   matchingAdminDeploymentModel,
 } from "../../models/deployment-model.js";
+import { readModelCredential } from "../../models/model-credential-read.js";
 import {
   persistRefreshedModelCredential,
   refreshStoredModelCredential,
@@ -27,6 +28,7 @@ import {
 } from "../../models/model-provider-allowlist.js";
 import {
   deploymentModelRole,
+  memberHoldsUnspentCreditGrant,
   ORGANIZATION_MODEL_CONNECTION_PREFIX,
   resolveMemberMainModel,
 } from "../../models/model-roles.js";
@@ -62,6 +64,7 @@ export interface TeamChatEngagementInput {
     name: string;
     modelProvider: string | null;
     modelId: string | null;
+    modelCredentialId?: string | null;
   };
   channelId: string;
   channelName?: string;
@@ -232,7 +235,14 @@ export class ModelTeamChatEngagementJudge implements TeamChatEngagementJudge {
     // A member's own key for a refused provider is never read, even for the operator's judge.
     const overrideCredential =
       requestedProvider && !refused(requestedProvider)
-        ? await findModelCredential(this.deps.prisma, scope, requestedProvider)
+        ? ((!this.deps.providerOverride && bot.modelCredentialId
+            ? await findModelCredentialById(
+                this.deps.prisma,
+                scope,
+                bot.modelCredentialId,
+                requestedProvider,
+              )
+            : null) ?? (await findModelCredential(this.deps.prisma, scope, requestedProvider)))
         : null;
     const explicitJudgeOverride = Boolean(this.deps.providerOverride && this.deps.modelOverride);
     const useOverride = Boolean(
@@ -260,6 +270,9 @@ export class ModelTeamChatEngagementJudge implements TeamChatEngagementJudge {
     const fallback = deploymentModelRole("main", {
       settings,
       deployment: { provider: this.deps.deploymentProvider, model: this.deps.deploymentModel },
+      unspentCreditGrant:
+        settings?.modelCreditsEnabled === true &&
+        (await memberHoldsUnspentCreditGrant(this.deps.prisma, scope)),
     }).primary;
     // The operator's own judge setting is deployment configuration, not a user choice, so
     // the allowlist never refuses it. Any other pin the list refuses is skipped rather than
@@ -326,10 +339,14 @@ export class ModelTeamChatEngagementJudge implements TeamChatEngagementJudge {
         !pinned &&
         !mainModel &&
         matchingAdminDeploymentModel(settings, provider, modelId);
+      const connection =
+        admin && !material
+          ? await loadAdminDeploymentConnection(this.deps.secrets, admin.cipher)
+          : undefined;
       const apiKey =
         material?.apiKey ??
-        (admin
-          ? await loadAdminDeploymentModelKey(this.deps.secrets, admin.cipher)
+        (connection
+          ? connection.apiKey
           : provider === this.deps.deploymentProvider
             ? this.deps.deploymentModelKey
             : undefined);
@@ -341,6 +358,12 @@ export class ModelTeamChatEngagementJudge implements TeamChatEngagementJudge {
           provider,
           id: modelId,
           ...material,
+          ...(connection?.baseUrl
+            ? {
+                baseUrl: connection.baseUrl,
+                allowPrivateEndpoint: this.deps.allowPrivateEndpoint === true,
+              }
+            : {}),
           ...(apiKey ? { apiKey } : {}),
           callObserver,
           billing: modelBilling({ credits: Boolean(callObserver || material) }),
@@ -352,7 +375,12 @@ export class ModelTeamChatEngagementJudge implements TeamChatEngagementJudge {
       where: { id: credential.secretId, userId: bot.userId, spaceId: null },
     });
     if (!secret) return null;
-    const plaintext = await this.deps.secrets.load(secret.ciphertext, secret.id);
+    const plaintext = await readModelCredential(
+      this.deps.secrets,
+      secret.ciphertext,
+      secret.id,
+      "team_chat",
+    );
     const retire = retireToReconnectMarker(
       this.deps.prisma,
       this.deps.secrets,
@@ -418,9 +446,22 @@ export class ModelTeamChatEngagementJudge implements TeamChatEngagementJudge {
           billing,
           apiKey: parsed.apiKey,
           baseUrl: parsed.baseUrl,
+          apiProtocol: modelSettings.apiProtocol,
+          thinkingLevels: parsed.listedModels?.[modelId]?.thinkingLevels,
           headers: parsed.headers,
           allowPrivateEndpoint: this.deps.allowPrivateEndpoint === true,
-
+          ...limit,
+          ...context,
+        },
+      };
+    }
+    if (parsed.kind === "cli") {
+      if (!(parsed.enabledModelIds ?? []).includes(modelId)) return null;
+      return {
+        model: {
+          provider,
+          id: modelId,
+          billing,
           ...limit,
           ...context,
         },

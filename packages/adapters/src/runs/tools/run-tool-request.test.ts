@@ -1,11 +1,13 @@
 import { ROUTINE_NAME_MAX_LENGTH } from "@rakazo/contracts";
 import { REDACTED_MARKER } from "@rakazo/core";
+import { toolEffectIdempotencyKey } from "@rakazo/core/node/approval-effect-key";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApprovalAskBlock } from "../../approvals/approval-ask.js";
 import { relabelVaultItem, resolveLoginFill, storeBotSecret } from "../../secrets/bot-secrets.js";
 import { fakeDatabase } from "../../secrets/bot-secrets.test-support.js";
 import { EncryptedSecretStore } from "../../secrets/secrets.js";
 import { LOGIN_CODE_FIELD, vaultLoginUseOf } from "../../secrets/vault/vault-card-use.js";
+import { attachFileWithScreenshot } from "../../tools/builtin-computer.tool-definition.js";
 import type { ToolRequest } from "./run-tool-request.js";
 import { prepareScheduleUpdateApproval, prepareToolRequest } from "./run-tool-request.js";
 import { taskTools } from "./run-tools-tasks.js";
@@ -25,12 +27,13 @@ function ownBotUpdateCall() {
           }),
           findUniqueOrThrow: async () => ({ instructions: "" }),
         },
+        threadRead: { findFirst: async (): Promise<{ muted: boolean | null } | null> => null },
       },
     },
     run: { trigger: "user", threadId: "thread-1" },
     bot: { id: "bot-1" },
     source: { ownerStartedRun: true },
-    state: { tainted: true, earlierAttempt: Promise.resolve(false) },
+    state: {},
     trust: {
       loadAutoReviewPreference: async () => ({ enabled: true, skipApprovals: false }),
       receivedOutsideMessage: async () => false,
@@ -55,8 +58,6 @@ function ownBotUpdateCall() {
     replayEffectToolName: "update_bot",
     fleetSummary: undefined,
     heldForApproval: false,
-    settingsChange: false,
-    ignoresAllowRules: false,
     purchase: undefined,
     cardUse: undefined,
     loginUse: undefined,
@@ -64,20 +65,28 @@ function ownBotUpdateCall() {
   return { ctx, request: () => structuredClone(request) };
 }
 
-describe("prepareToolRequest: update_bot owner settings after outside content", () => {
-  it("prepares the change and marks it for the approval model to check", async () => {
+describe("prepareToolRequest: update_bot owner settings", () => {
+  it("prepares the change without adding a special-case settings override", async () => {
     const { ctx, request } = ownBotUpdateCall();
     const prepared = request();
     await expect(prepareToolRequest(ctx as never, prepared)).resolves.toBeUndefined();
-    expect(prepared.settingsChange).toBe(true);
+    expect(prepared.heldForApproval).toBe(false);
   });
+});
 
-  it("keeps preparing the change while the run is untainted", async () => {
+describe("prepareToolRequest: a mute sent again", () => {
+  it("keeps a mute that already matches, so the member's handler acknowledges it", async () => {
     const { ctx, request } = ownBotUpdateCall();
-    ctx.state.tainted = false;
-    for (let index = 0; index < 3; index += 1) {
-      await expect(prepareToolRequest(ctx as never, request())).resolves.toBeUndefined();
-    }
+    Object.assign(ctx.deps.prisma, {
+      bot: {
+        findUnique: async () => ({ notifyOnFinish: true, conversationMode: "private" }),
+      },
+      thread: { findUnique: async () => null },
+    });
+    Object.assign(ctx.run, { botId: "bot-1", userId: "member-1" });
+    const prepared = { ...request(), args: { notifyOnFinish: true } };
+    await expect(prepareToolRequest(ctx as never, prepared)).resolves.toBeUndefined();
+    expect(prepared.args).toEqual({ notifyOnFinish: true });
   });
 });
 
@@ -116,6 +125,28 @@ describe("prepareToolRequest: after the bot archived itself", () => {
   });
 });
 
+describe("prepareToolRequest: screen attachments", () => {
+  const takeScreenshot = (): ToolRequest => ({
+    ...ownBotUpdateCall().request(),
+    name: "attach_file",
+    args: { screenshot: true },
+  });
+
+  it("refuses a runtime call when screenshot attachments were unavailable", async () => {
+    const ctx = { bot: {}, state: {}, tools: { builtins: [] } };
+    await expect(prepareToolRequest(ctx as never, takeScreenshot())).resolves.toEqual({
+      error: "Screenshot attachments are unavailable in this run.",
+    });
+  });
+
+  it("allows screenshot attachments when offered", async () => {
+    const ctx = { bot: {}, state: {}, tools: { builtins: [attachFileWithScreenshot] } };
+    const request = takeScreenshot();
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toBeUndefined();
+    expect(request).toMatchObject({ heldForApproval: false });
+  });
+});
+
 describe("private task tools after shared-channel messages", () => {
   it.each([
     "schedule_create",
@@ -123,8 +154,7 @@ describe("private task tools after shared-channel messages", () => {
     "schedule_update",
     "schedule_cancel",
     "skill_read",
-    "skill_create",
-    "skill_update",
+    "skill_manage",
     "skill_delete",
     "remove_mcp_server",
   ])("refuses %s for original and claimed shared-channel messages", async (name) => {
@@ -143,6 +173,39 @@ describe("private task tools after shared-channel messages", () => {
       await expect(prepareToolRequest(ctx as never, request)).resolves.toEqual({
         error: "This tool is unavailable after a shared-channel message.",
       });
+    }
+  });
+
+  it.each(["read_file", "shell", "save_page", "update_bot", "list_secrets", "gmail_get_message"])(
+    "refuses %s in a non-owner shared-channel run",
+    async (name) => {
+      const ctx = {
+        deps: { prisma: { steeringMessage: { findFirst: vi.fn(async () => null) } } },
+        run: {},
+        bot: {},
+        state: {},
+        runId: "run-1",
+        source: { messagingChannelRun: true, nonOwnerMessagingRun: true },
+      };
+      const request = { name, args: {}, executionId: "call-1" } as ToolRequest;
+      await expect(prepareToolRequest(ctx as never, request)).resolves.toEqual({
+        error: "This tool is unavailable after a shared-channel message.",
+      });
+    },
+  );
+
+  it("keeps allowlisted tools available in shared-channel runs", async () => {
+    const ctx = {
+      deps: { prisma: { steeringMessage: { findFirst: vi.fn(async () => ({ id: "claimed" })) } } },
+      run: {},
+      bot: {},
+      state: {},
+      runId: "run-1",
+      source: { messagingChannelRun: true, nonOwnerMessagingRun: true },
+    };
+    for (const name of ["web_search", "web_fetch", "search_history", "read_history"]) {
+      const request = { name, args: {}, executionId: "call-1" } as ToolRequest;
+      await expect(prepareToolRequest(ctx as never, request)).resolves.toBeUndefined();
     }
   });
 
@@ -238,20 +301,19 @@ describe("schedule tools on another bot's routines", () => {
     expect(self.request.args).toEqual({ routineId: "r", active: false });
   });
 
-  it("holds a change for approval once outside text reached the run, and never a list", async () => {
-    const call = managedRoutineCall({ outsideMessage: true });
-    for (const name of ["schedule_update", "schedule_cancel"]) {
-      const { prepared, request } = call(name, {
-        bot_id: "child",
-        routineId: "r",
-        ...(name === "schedule_update" ? { active: false } : {}),
-      });
-      await expect(prepared).resolves.toBeUndefined();
-      expect(request).toMatchObject({ heldForApproval: true, ignoresAllowRules: true });
-    }
-    const list = call("schedule_list", { bot_id: "child" });
-    await expect(list.prepared).resolves.toBeUndefined();
-    expect(list.request.heldForApproval).toBeUndefined();
+  it("refuses edits to part of another bot's prompt in a run nobody is watching", async () => {
+    const { prepared } = managedRoutineCall({ ownerStartedRun: false, trigger: "webhook" })(
+      "schedule_update",
+      { bot_id: "child", routineId: "r", promptEdits: [{ find: "a", replace: "b" }] },
+    );
+    await expect(prepared).resolves.toEqual({
+      error: "promptEdits needs a run the owner started. Send the whole prompt instead.",
+    });
+    const own = managedRoutineCall({ ownerStartedRun: false, trigger: "webhook" })(
+      "schedule_update",
+      { bot_name: "Me", routineId: "r", promptEdits: [{ find: "a", replace: "b" }] },
+    );
+    await expect(own.prepared).resolves.toBeUndefined();
   });
 
   it.each(["webhook", "bot_message", "spawn", "tickets"])(
@@ -261,7 +323,7 @@ describe("schedule tools on another bot's routines", () => {
       for (const name of ["schedule_cancel", "schedule_list"]) {
         const { prepared, request } = call(name, { bot_id: "child", routineId: "r" });
         await expect(prepared).resolves.toBeUndefined();
-        expect(request).toMatchObject({ heldForApproval: true, ignoresAllowRules: true });
+        expect(request).toMatchObject({ heldForApproval: true });
       }
     },
   );
@@ -340,8 +402,6 @@ describe("prepareToolRequest: a saved login that asks first", () => {
       replayEffectToolName: "browser_act",
       fleetSummary: undefined,
       heldForApproval: false,
-      settingsChange: false,
-      ignoresAllowRules: false,
       purchase: undefined,
       cardUse: undefined,
       loginUse: undefined,
@@ -757,9 +817,9 @@ describe("prepareToolRequest: a saved login that asks first", () => {
 });
 
 describe("the user's computer after a routine or webhook joined the run", () => {
-  function userComputerCall(claimed: boolean) {
+  function userComputerCall(originTrigger: "routine" | "webhook" | null) {
     const findFirst = vi.fn(async (_query: { where: Record<string, unknown> }) =>
-      claimed ? { id: "steering-1" } : null,
+      originTrigger ? { id: "steering-1", originTrigger } : null,
     );
     const ctx = {
       deps: { prisma: { steeringMessage: { findFirst } }, userDevices: {} },
@@ -777,21 +837,168 @@ describe("the user's computer after a routine or webhook joined the run", () => 
     return { ctx, request, findFirst };
   }
 
-  it("refuses once the run has read a handed-over routine or webhook task", async () => {
-    const { ctx, request, findFirst } = userComputerCall(true);
+  it("refuses once the run has read a handed-over routine task", async () => {
+    const { ctx, request, findFirst } = userComputerCall("routine");
     await expect(prepareToolRequest(ctx as never, request)).resolves.toEqual({
-      error: "The user's computer is not available in this run.",
+      error: "A routine joined this run, so the user's computer is off until the run ends.",
     });
-    expect(findFirst.mock.calls.at(-1)?.[0].where).toEqual({
-      runId: "run-1",
-      claimedAt: { not: null },
-      originTrigger: { in: ["routine", "webhook"] },
+    expect(findFirst.mock.calls.at(-1)?.[0]).toEqual({
+      where: {
+        runId: "run-1",
+        claimedAt: { not: null },
+        originTrigger: { in: ["routine", "webhook"] },
+      },
+      select: { id: true, originTrigger: true },
+    });
+  });
+
+  it("refuses once the run has read a handed-over webhook task", async () => {
+    const { ctx, request } = userComputerCall("webhook");
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toEqual({
+      error: "A webhook joined this run, so the user's computer is off until the run ends.",
     });
   });
 
   it("stays available in the owner's own run", async () => {
-    const { ctx, request } = userComputerCall(false);
+    const { ctx, request } = userComputerCall(null);
     await expect(prepareToolRequest(ctx as never, request)).resolves.toBeUndefined();
+  });
+});
+
+describe("the user's phone after a routine or webhook joined the run", () => {
+  function phoneCall(originTrigger: "routine" | null, ownerComputerRoutine = false) {
+    const ctx = {
+      deps: {
+        prisma: {
+          steeringMessage: {
+            findFirst: vi.fn(async () =>
+              originTrigger ? { id: "steering-1", originTrigger } : null,
+            ),
+          },
+          routine: { findUnique: vi.fn(async () => null) },
+          userDevice: { findMany: vi.fn(async () => [{ id: "phone-1", name: "Pixel" }]) },
+        },
+      },
+      run: { trigger: ownerComputerRoutine ? "routine" : "user", routineId: "routine-1" },
+      task: { prompt: "Check phone usage" },
+      bot: {},
+      state: {},
+      runId: "run-1",
+      source: { messagingChannelRun: false, userComputerOwner: "user-1", ownerComputerRoutine },
+    };
+    const request = {
+      name: "phone_app_usage",
+      args: {},
+      executionId: JSON.stringify(["pi-tool", "main", "call-1"]),
+    } as ToolRequest;
+    return { ctx, request };
+  }
+
+  it("refuses once the run has read a handed-over routine task", async () => {
+    const { ctx, request } = phoneCall("routine");
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toEqual({
+      error: "A routine joined this run, so the user's phone is off until the run ends.",
+    });
+  });
+
+  it("refuses a routine whose permission was turned off mid-run", async () => {
+    const { ctx, request } = phoneCall(null, true);
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toEqual({
+      error: "This routine no longer has permission to use the user's phone.",
+    });
+  });
+
+  it("names the granted phone in the owner's own run", async () => {
+    const { ctx, request } = phoneCall(null);
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toBeUndefined();
+    expect(request.args).toEqual({ phone: "phone-1" });
+  });
+
+  function resumedPhoneCall() {
+    const { ctx, request } = phoneCall(null);
+    request.args = { phone: "Pixel", app: "Reader" };
+    const saved = { phone: "phone-2", app: "Reader" };
+    const key = toolEffectIdempotencyKey(ctx.runId, request.name, saved);
+    const resumed = {
+      ...ctx,
+      fence: 2,
+      run: { ...ctx.run, spaceId: "space-1" },
+      state: { effects: { consumedIds: new Set(), counts: new Map() } },
+      deps: {
+        prisma: {
+          ...ctx.deps.prisma,
+          externalEffect: {
+            findMany: async () => [{ id: "prior", request: saved, idempotencyKey: key }],
+          },
+        },
+      },
+    };
+    return { resumed, request, key };
+  }
+
+  it("does not redirect an interrupted app query to another phone with the same name", async () => {
+    const { resumed, request } = resumedPhoneCall();
+    request.args.app = "reader";
+    await expect(prepareToolRequest(resumed as never, request)).resolves.toHaveProperty("error");
+  });
+
+  it("lets the resumed turn ask for a different phone by its distinct name", async () => {
+    const { resumed, request } = resumedPhoneCall();
+    resumed.deps.prisma.userDevice.findMany.mockResolvedValue([
+      { id: "phone-1", name: "Pixel" },
+      { id: "phone-2", name: "Work" },
+    ]);
+    await expect(prepareToolRequest(resumed as never, request)).resolves.toBeUndefined();
+    expect(request.args).toEqual({ phone: "phone-1", app: "Reader" });
+  });
+
+  it("keeps the original query spelling for the effect key on the same phone", async () => {
+    const { resumed, request, key } = resumedPhoneCall();
+    request.args = { phone: "phone-2", app: "READER" };
+    resumed.deps.prisma.userDevice.findMany.mockResolvedValue([{ id: "phone-2", name: "Pixel" }]);
+    await expect(prepareToolRequest(resumed as never, request)).resolves.toBeUndefined();
+    expect(toolEffectIdempotencyKey(resumed.runId, request.name, request.args)).toBe(key);
+  });
+
+  it("preserves a matching replay even when another saved phone request is unreadable", async () => {
+    const { resumed, request, key } = resumedPhoneCall();
+    request.args = { phone: "phone-2", app: "reader" };
+    resumed.deps.prisma.userDevice.findMany.mockResolvedValue([{ id: "phone-2", name: "Pixel" }]);
+    const effects = resumed.deps.prisma.externalEffect;
+    const prior = await effects.findMany();
+    effects.findMany = async () => [
+      { id: "other", request: { phone: "", app: "Other" }, idempotencyKey: "other" },
+      ...prior,
+    ];
+    await expect(prepareToolRequest(resumed as never, request)).resolves.toBeUndefined();
+    expect(toolEffectIdempotencyKey(resumed.runId, request.name, request.args)).toBe(key);
+  });
+
+  it("refuses to guess a target from a name when the old binding is unreadable", async () => {
+    const { resumed, request, key } = resumedPhoneCall();
+    resumed.deps.prisma.externalEffect.findMany = async () => [
+      { id: "prior", request: { phone: "", app: "Reader" }, idempotencyKey: key },
+    ];
+    await expect(prepareToolRequest(resumed as never, request)).resolves.toHaveProperty("error");
+  });
+
+  it("allows another phone query after the first was answered in the saved turn", async () => {
+    const { resumed, request, key } = resumedPhoneCall();
+    resumed.state.effects.counts.set(key, 1);
+    await expect(prepareToolRequest(resumed as never, request)).resolves.toBeUndefined();
+    expect(request.args).toEqual({ phone: "phone-1", app: "Reader" });
+  });
+
+  it("treats the phone in an approved request only as an id", async () => {
+    const { ctx, request } = phoneCall(null);
+    request.nextApprovedTool = request.name;
+    request.args = { phone: "phone-1" };
+    ctx.deps.prisma.userDevice.findMany.mockResolvedValue([
+      { id: "phone-1", name: "Pixel" },
+      { id: "phone-2", name: "phone-1" },
+    ]);
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toBeUndefined();
+    expect(request.args).toEqual({ phone: "phone-1" });
   });
 });
 
@@ -820,6 +1027,7 @@ describe("a schedule_update that needs an approval preview", () => {
     githubEnabled: false,
     messageProvider: null,
     emailSenders: null,
+    eventFilters: {},
   };
   /** A watch has no schedule: it checks for changes every so many minutes. */
   const watching = {
@@ -839,6 +1047,9 @@ describe("a schedule_update that needs an approval preview", () => {
     const ctx = {
       deps: {
         prisma: {
+          $transaction(run: (tx: unknown) => Promise<unknown>) {
+            return run(this);
+          },
           routine: {
             findFirst: vi.fn(async () => stored()),
             updateMany: vi.fn(async () => ({ count: 1 })),
@@ -846,7 +1057,12 @@ describe("a schedule_update that needs an approval preview", () => {
           bot: { findFirst: vi.fn(async () => ({ id: "bot-1", userId: owner })) },
           steeringMessage: { findFirst: vi.fn(async () => null) },
         },
-        jobs: { enqueue: vi.fn(async () => undefined), cancel: vi.fn(async () => undefined) },
+        jobs: {
+          enqueue: vi.fn(async () => undefined),
+          cancel: vi.fn(async () => undefined),
+          enqueueIn: vi.fn(async () => undefined),
+          cancelIn: vi.fn(async () => undefined),
+        },
         events: { append: vi.fn(async () => undefined) },
         secretStore: { put: vi.fn(async () => undefined) },
       },
@@ -1083,6 +1299,8 @@ describe("a schedule_update that needs an approval preview", () => {
     expect(deps.events.append).not.toHaveBeenCalled();
     expect(deps.jobs.enqueue).not.toHaveBeenCalled();
     expect(deps.jobs.cancel).not.toHaveBeenCalled();
+    expect(deps.jobs.enqueueIn).not.toHaveBeenCalled();
+    expect(deps.jobs.cancelIn).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1225,6 +1443,34 @@ describe("a schedule_update that needs an approval preview", () => {
       ok: true,
       changes: { active: { before: true, after: false } },
     });
+  });
+
+  it("shows a change to part of a prompt and saves it over the prompt the card showed", async () => {
+    const promptEdits = [{ find: "the usual", replace: "fewer" }];
+    const { ctx, request, updateMany } = updateCall({ routineId: "routine-1", promptEdits });
+    await expect(prepareToolRequest(ctx as never, request)).resolves.toBeUndefined();
+    await expect(prepareScheduleUpdateApproval(ctx as never, request)).resolves.toBeUndefined();
+    expect(request.fleetSummary?.lines).toEqual([
+      "Instructions: Order fewer groceries",
+      "Previously: Order the usual groceries",
+    ]);
+    expect(request.effectRequest).toEqual({
+      routineId: "routine-1",
+      promptEdits,
+      expected: { prompt: "Order the usual groceries" },
+    });
+    const replay = {
+      name: "schedule_update",
+      args: request.effectRequest,
+      finish: async (result: unknown) => result,
+    } as never;
+    await expect(taskTools.schedule_update!(ctx as never, replay)).resolves.toMatchObject({
+      ok: true,
+      changes: { prompt: { promptLength: "Order fewer groceries".length } },
+    });
+    expect(updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { prompt: "Order fewer groceries" } }),
+    );
   });
 
   it("answers a routine that moved after its plain card too, instead of overwriting it", async () => {

@@ -71,7 +71,7 @@ const NOT_PASSED: Record<string, string> = {
   RAKAZO_COMPOSE_PROJECT_NAME: "read by the updater sidecar, which has its own environment",
   RAKAZO_COMPUTER_PROXY_CONFIG: "built by the API and passed only to the computer prepare command",
   RAKAZO_IMAGE_TAG: "read by deployment tooling and the updater sidecar, not app processes",
-  RAKAZO_DEPLOYED_MIGRATIONS: "passed only to the migration CLI by the production deploy script",
+  RAKAZO_DEPLOYED_MIGRATIONS: "passed only to the migration CLI by the deploy script and updater",
   RAKAZO_IMAGE_TAG_PREVIOUS: "read by the updater sidecar, which has its own environment",
   RAKAZO_DB_PACKAGE_DIR: "passed only to the migration CLI by the desktop app's native stack",
   RAKAZO_ENV_FILE: "set by the desktop app's native stack so no stray .env is read",
@@ -82,6 +82,7 @@ const NOT_PASSED: Record<string, string> = {
   LOCAL_VM_CPUS: LOCAL_VM,
   LOCAL_VM_MEMORY: LOCAL_VM,
   KUBERNETES_SANDBOX_COMPUTER_IMAGE: KUBERNETES_SANDBOX,
+  KUBERNETES_SANDBOX_EPHEMERAL_STORAGE_LIMIT: KUBERNETES_SANDBOX,
   KUBERNETES_SANDBOX_HOME_CLAIM: KUBERNETES_SANDBOX,
   KUBERNETES_SANDBOX_HOME_COLOCATE_LABELS: KUBERNETES_SANDBOX,
   KUBERNETES_SANDBOX_HOME_COLOCATE_NAMESPACE: KUBERNETES_SANDBOX,
@@ -213,7 +214,7 @@ function piEnvKeys(): string[] {
   return names.map((match) => match[1] ?? "");
 }
 
-function expectedKeys(service: "api" | "worker"): string[] {
+function expectedKeys(service: "api" | "worker", production = false): string[] {
   const keys = new Set([
     ...scanEnvReads(SOURCES[service]),
     ...piEnvKeys(),
@@ -222,6 +223,7 @@ function expectedKeys(service: "api" | "worker"): string[] {
   ]);
   for (const key of Object.keys(NOT_PASSED)) keys.delete(key);
   for (const key of DENIED[service]) keys.delete(key);
+  if (!production) keys.delete("USER_DEVICE_FORWARD_ORIGIN");
   return [...keys].sort();
 }
 
@@ -275,7 +277,8 @@ describe("api and worker environment allowlists", () => {
       for (const service of ["api", "worker"] as const) {
         for (const file of files) expect(loadServices(file)[service]?.env_file).toBeUndefined();
         const keys = Object.keys(stackEnvironment(files, service)).sort();
-        expect({ service, keys }).toEqual({ service, keys: expectedKeys(service) });
+        const expected = expectedKeys(service, files.includes("docker-compose.prod.yml"));
+        expect({ service, keys }).toEqual({ service, keys: expected });
       }
     },
   );
@@ -294,7 +297,13 @@ describe("api and worker environment allowlists", () => {
       ]) {
         expect(worker).not.toHaveProperty(key);
       }
-      expect(stackEnvironment(files, "api")).not.toHaveProperty("RAKAZO_UPDATER_TOKEN");
+      expect(stackEnvironment(files, "api").RAKAZO_UPDATER_TOKEN).toBe(
+        files.includes("docker-compose.images.yml")
+          ? // biome-ignore lint/suspicious/noTemplateCurlyInString: this is the literal Compose expression
+            "${RAKAZO_UPDATER_TOKEN:-}"
+          : // biome-ignore lint/suspicious/noTemplateCurlyInString: this is the literal Compose expression
+            "${RAKAZO_UPDATER_URL:+${RAKAZO_UPDATER_TOKEN:-}}",
+      );
       // The database password reaches both processes only inside DATABASE_URL.
       expect(stackEnvironment(files, "api")).not.toHaveProperty("POSTGRES_PASSWORD");
       // The owner login goes only to the migrate container, which gets nothing else.
@@ -302,6 +311,7 @@ describe("api and worker environment allowlists", () => {
       expect(Object.keys(stackEnvironment(files, "migrate")).sort()).toEqual([
         "DATABASE_MIGRATION_URL",
         "DATABASE_URL",
+        "RAKAZO_DEPLOYED_MIGRATIONS",
       ]);
     },
   );

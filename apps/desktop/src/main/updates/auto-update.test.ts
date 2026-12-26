@@ -656,7 +656,7 @@ describe("DesktopUpdateController", () => {
       message: "The update could not be completed. Try again later.",
     });
     vi.mocked(fake.updater.quitAndInstall).mockImplementation(() => undefined);
-    expect(await controller.install()).toMatchObject({ phase: "ready", message: null });
+    expect(await controller.install()).toMatchObject({ phase: "installing", message: null });
     expect(fake.updater.quitAndInstall).toHaveBeenCalledTimes(3);
     expect(fake.updater.downloadUpdate).toHaveBeenCalledTimes(1);
   });
@@ -682,7 +682,7 @@ describe("DesktopUpdateController", () => {
     await controller.check(false);
     await vi.waitFor(() => expect(controller.state().phase).toBe("ready"));
 
-    expect(await controller.install()).toMatchObject({ phase: "ready", message: null });
+    expect(await controller.install()).toMatchObject({ phase: "installing", message: null });
     expect(fake.updater.quitAndInstall).toHaveBeenCalledTimes(1);
 
     fake.emit("error", new Error("installer failed after returning"));
@@ -693,7 +693,7 @@ describe("DesktopUpdateController", () => {
     });
     expect(onInstallFailure).toHaveBeenCalledTimes(1);
 
-    expect(await controller.install()).toMatchObject({ phase: "ready", message: null });
+    expect(await controller.install()).toMatchObject({ phase: "installing", message: null });
     expect(fake.updater.quitAndInstall).toHaveBeenCalledTimes(2);
     expect(fake.updater.downloadUpdate).toHaveBeenCalledTimes(1);
   });
@@ -716,7 +716,7 @@ describe("DesktopUpdateController", () => {
 
     fake.emit("error", new Error("socket hang up"));
     expect(controller.state()).toEqual(ready);
-    expect(await controller.install()).toMatchObject({ phase: "ready", message: null });
+    expect(await controller.install()).toMatchObject({ phase: "installing", message: null });
     expect(fake.updater.quitAndInstall).toHaveBeenCalledTimes(1);
   });
 
@@ -930,9 +930,12 @@ describe("DesktopUpdateController", () => {
       return fake;
     }
 
-    async function readyController(installed: string | null) {
+    async function readyController(installed: string | null | (() => string | null)) {
       const fake = readyUpdater();
-      const env = { ...packaged, installedVersion: () => installed };
+      const env = {
+        ...packaged,
+        installedVersion: typeof installed === "function" ? installed : () => installed,
+      };
       const controller = new DesktopUpdateController(env, async () => fake.updater, clock);
       await controller.check(false);
       await vi.waitFor(() => expect(controller.state().phase).toBe("ready"));
@@ -959,6 +962,16 @@ describe("DesktopUpdateController", () => {
       const { fake, controller } = await readyController(null);
       expect(controller.installBeforeQuit()).toBeNull();
       expect(fake.updater.quitAndInstall).not.toHaveBeenCalled();
+    });
+
+    it("does not lock out install() if installBeforeQuit() skipped because disk version differed", async () => {
+      let diskVersion: string | null = "0.3.0";
+      const { fake, controller } = await readyController(() => diskVersion);
+      expect(controller.installBeforeQuit()).toBeNull();
+      expect(fake.updater.quitAndInstall).not.toHaveBeenCalled();
+      diskVersion = "0.1.0";
+      await controller.install();
+      expect(fake.updater.quitAndInstall).toHaveBeenCalledTimes(1);
     });
 
     it("lets the app quit when staging fails", async () => {

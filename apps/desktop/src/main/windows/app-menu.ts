@@ -1,13 +1,17 @@
-import type { DesktopMenuCommand, DesktopUpdateState } from "@rakazo/contracts";
-import { app, dialog, Menu } from "electron";
+import type { DesktopMenuCommand, DesktopSetup, DesktopUpdateState } from "@rakazo/contracts";
+import { app, BrowserWindow, dialog, Menu } from "electron";
 import { desktop } from "../desktop-state.js";
 import { desktopLocale, t } from "../i18n.js";
-import { leftBehindStopSettled, showSetupWindow } from "../setup/setup-window.js";
+import {
+  isSetupSaveInProgress,
+  leftBehindStopSettled,
+  showSetupWindow,
+} from "../setup/setup-window.js";
 import type { createLocalComputerChoice } from "../this-computer/local-settings.js";
 import { quitAndStopBotsItem } from "../this-computer/stop-local-stack.js";
 import { updaterSupport } from "../updates/auto-update.js";
-import { remoteServerOrigin } from "./app-window.js";
 import { revealSecondInstanceWindow, secondInstanceWindow } from "./second-instance.js";
+import { switchServer } from "./server-switch.js";
 
 let menuUpdateCheck: Promise<void> | null = null;
 /** Works before sign-in, unlike the settings section, and answers with native alerts. */
@@ -83,18 +87,32 @@ export async function installUpdate() {
     return desktop.desktopUpdater.state();
   }
   const state = await desktop.desktopUpdater.install();
-  // A failed install stays ready for retry but reports a message. Restore normal
+  // A failed install returns to ready for retry and reports a message. Restore normal
   // window behavior while the user keeps working after that failure.
-  if (state.phase !== "ready" || state.message !== null) desktop.quitting = false;
+  if (state.phase !== "installing" || state.message !== null) desktop.quitting = false;
   return state;
 }
 /** Keeps the menu item's label and the Dock or taskbar progress bar in step with the updater. */
 export function followUpdateState(rebuildMenu: () => void) {
   let phase = desktop.desktopUpdater.state().phase;
+  let progressWindow: BrowserWindow | null = null;
   return desktop.desktopUpdater.subscribe((state) => {
     const window = desktop.mainWindow;
+    // On Windows and Linux each window shows its own bar; one left behind would stay stuck.
+    if (progressWindow !== window && progressWindow && !progressWindow.isDestroyed())
+      progressWindow.setProgressBar(-1);
+    progressWindow = window;
     if (window && !window.isDestroyed()) {
-      window.setProgressBar(state.phase === "downloading" ? (state.percent ?? 0) / 100 : -1);
+      window.setProgressBar(
+        state.phase === "downloading"
+          ? (state.percent ?? 0) / 100
+          : state.phase === "installing"
+            ? 2
+            : -1,
+      );
+    }
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send("desktop.update.changed");
     }
     if (state.phase !== phase) {
       phase = state.phase;
@@ -106,6 +124,7 @@ function updateMenuLabel(phase: DesktopUpdateState["phase"] | undefined) {
   if (phase === "checking") return t("Checking for Updates…");
   if (phase === "available" || phase === "downloading") return t("Downloading Update…");
   if (phase === "ready") return t("Restart to Update…");
+  if (phase === "installing") return t("Installing Update…");
   return t("Check for Updates…");
 }
 /**
@@ -123,16 +142,86 @@ function sendToAppWindow(channel: "desktop.settings.open" | "desktop.computer.co
   win.webContents.send(channel);
 }
 type MenuActions = {
+  activatePointAsk: () => void;
   revokeLocalComputerAccess: ReturnType<typeof createLocalComputerChoice>["revoke"];
   updaterEnvironment: Parameters<typeof updaterSupport>[0];
 };
 
+/**
+ * Change Server opens setup. With servers used before, it becomes a list to switch between them
+ * at once, each signed in to its own session; setup stays one item below.
+ */
+function changeServerMenuItem(
+  current: DesktopSetup | null,
+  saved: readonly DesktopSetup[],
+  rebuildMenu: () => void,
+): Electron.MenuItemConstructorOptions {
+  // A switch in flight closes setup when it ends, so setup waits for it instead of losing input.
+  const openSetup = {
+    accelerator: "CmdOrCtrl+Shift+K",
+    click: () => {
+      if (!isSetupSaveInProgress()) showSetupWindow();
+    },
+  };
+  if (saved.length === 0) {
+    return { id: "change-rakazo-server", label: t("Change Legiara Server…"), ...openSetup };
+  }
+  return {
+    id: "change-rakazo-server",
+    label: t("Switch Server"),
+    submenu: [
+      ...(current === null ? [] : [current]).map((server) => ({
+        label: server.mode === "new" ? t("This computer") : new URL(server.serverUrl).host,
+        type: "radio" as const,
+        checked: true,
+      })),
+      ...saved.map((server) => ({
+        label: new URL(server.serverUrl).host,
+        type: "radio" as const,
+        checked: false,
+        // A radio item checks itself when clicked; the rebuilt menu shows where the app is.
+        click: () => void switchServer(server, rebuildMenu),
+      })),
+      { type: "separator" },
+      {
+        label: t("Open Server in New Window"),
+        submenu: saved.map((server) => ({
+          label: new URL(server.serverUrl).host,
+          click: () => void switchServer(server, rebuildMenu, true),
+        })),
+      },
+      { label: t("Add Server…"), ...openSetup },
+    ],
+  };
+}
+
+/** What Quit and Stop Bots does, from the menu or the page. */
+export function stopBotsActions(rebuildMenu: () => void) {
+  return {
+    stop: () => {
+      desktop.hostComputer?.activate(false);
+      return desktop.localStack.stop().then((state) => {
+        if (state.phase === "failed") showSetupWindow(state.message);
+        return state;
+      });
+    },
+    quit: () => app.quit(),
+    rebuildMenu,
+  };
+}
+
 /** The app menu's installer. It runs again whenever what the menu shows changes. */
 export function applicationMenuInstaller({
+  activatePointAsk,
   revokeLocalComputerAccess,
   updaterEnvironment,
 }: MenuActions) {
   return function installApplicationMenu() {
+    const pointAsk: Electron.MenuItemConstructorOptions = {
+      label: t("Point and Ask"),
+      enabled: Boolean(desktop.currentTargetUrl && !desktop.setupWindow),
+      click: activatePointAsk,
+    };
     const computerAccess: Electron.MenuItemConstructorOptions = {
       label: t("Computer Access…"),
       visible: desktop.currentSetup?.mode === "new",
@@ -140,7 +229,7 @@ export function applicationMenuInstaller({
     };
     const revokeComputerAccess: Electron.MenuItemConstructorOptions = {
       label: t("Revoke Local Computer Access"),
-      visible: remoteServerOrigin() === null && desktop.hostComputer?.isEnabled() === true,
+      visible: desktop.currentSetup?.mode === "new" && desktop.hostComputer?.isEnabled() === true,
       click: () => void revokeLocalComputerAccess().catch(() => undefined),
     };
     // Cmd+, is the macOS Settings chord, and no page keydown can see it: the OS takes
@@ -154,28 +243,20 @@ export function applicationMenuInstaller({
     const checkForUpdates: Electron.MenuItemConstructorOptions = {
       label: updateMenuLabel(updatePhase),
       enabled:
-        updatePhase !== "checking" && updatePhase !== "available" && updatePhase !== "downloading",
+        updatePhase !== "checking" &&
+        updatePhase !== "available" &&
+        updatePhase !== "downloading" &&
+        updatePhase !== "installing",
       visible: updaterSupport(updaterEnvironment).supported,
       click: () => void checkForUpdatesFromMenu(),
     };
-    const changeServer: Electron.MenuItemConstructorOptions = {
-      id: "change-rakazo-server",
-      label: t("Change Legiara Server…"),
-      accelerator: "CmdOrCtrl+Shift+K",
-      click: () => showSetupWindow(),
-    };
+    const changeServer = changeServerMenuItem(desktop.currentSetup, desktop.savedServers, () =>
+      installApplicationMenu(),
+    );
     const quitAndStopBots = quitAndStopBotsItem({
       mode: desktop.currentSetup?.mode,
       stackRunning: desktop.localStack.managedStackRunning(),
-      stop: () => {
-        desktop.hostComputer?.activate(false);
-        return desktop.localStack.stop().then((state) => {
-          if (state.phase === "failed") showSetupWindow(state.message);
-          return state;
-        });
-      },
-      quit: () => app.quit(),
-      rebuildMenu: () => installApplicationMenu(),
+      ...stopBotsActions(() => installApplicationMenu()),
     });
     const isMac = process.platform === "darwin";
     // The page handles these chords itself and stops them, so a key press runs them once; the menu
@@ -277,6 +358,7 @@ export function applicationMenuInstaller({
                 openSettings,
                 checkForUpdates,
                 { type: "separator" },
+                pointAsk,
                 computerAccess,
                 revokeComputerAccess,
                 changeServer,
@@ -316,10 +398,13 @@ export function applicationMenuInstaller({
                 newItem,
                 newGroupItem,
                 { type: "separator" },
+                pointAsk,
                 connectAppsItem,
                 { type: "separator" },
+                // This menu bar stays hidden, so the page offers computer access (Settings) and
+                // Quit and Stop Bots (account menu). Revoke and Quit and Stop Bots stay here too
+                // for when the page cannot: signed out, or in setup after a failed start.
                 openSettings,
-                computerAccess,
                 revokeComputerAccess,
                 changeServer,
                 { type: "separator" },

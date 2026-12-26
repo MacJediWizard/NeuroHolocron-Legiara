@@ -1,3 +1,4 @@
+import type { ConnectorTool } from "@rakazo/adapter-kit";
 import type { MessageBlock } from "@rakazo/contracts";
 import {
   Id,
@@ -15,6 +16,8 @@ import {
   containsSecret,
   escapeSearchWildcards,
   redactSecrets,
+  textEditsGiven,
+  watchToolRefusal,
 } from "@rakazo/core";
 import type { Prisma } from "@rakazo/db";
 import {
@@ -28,14 +31,26 @@ import {
   signalPageUsers,
 } from "@rakazo/db";
 import { bestEffort } from "@rakazo/logging";
+import {
+  pageCollectionBindings,
+  pageLiveBindings,
+  replaceSourceData,
+} from "@rakazo/page-kit/compile";
 import { isPageIcon } from "@rakazo/page-kit/icon-names";
-import { checkPageSource, PAGE_KIT_GUIDE } from "@rakazo/page-kit/validate";
+import { checkPageSource, PAGE_KIT_GUIDE, PAGE_LISTS_GUIDE } from "@rakazo/page-kit/validate";
 import { z } from "zod";
 import { MAX_APPROVAL_DETAIL_LENGTH } from "../../approvals/approval-ask.js";
 import { argumentGiven } from "../../bots/update-bot-patch.js";
+import { declaredRead } from "../../routines/routine-watch.js";
 import { TOOL_RESULT_TEXT_LIMIT } from "../../runtime/pi/pi-runtime-limits.js";
+import { editText } from "../../tools/text-edits.js";
 import type { RunContext } from "../assembly/run-context.js";
-import { markReadOutsideContent, neverAsks } from "../assembly/run-context.js";
+import {
+  chatResourceScope,
+  conversationGroupId,
+  neverAsks,
+  recordOutsideText,
+} from "../assembly/run-context.js";
 import { publishMessage } from "../assembly/run-messages.js";
 import type { ToolCall, ToolHandlers } from "./run-tool-gate.js";
 import type { ToolRequest } from "./run-tool-request.js";
@@ -48,58 +63,22 @@ import {
   stagePageImages,
   storePageImages,
 } from "./run-tools-page-images.js";
-
-const MAX_EDITS = 50;
-
-type PageEdit = { find: string; replace: string };
-
-/** All edits or none: each `find` must occur exactly once in the result of the edits before it. */
-function applyPageEdits(
-  source: string,
-  edits: readonly PageEdit[],
-): { ok: true; source: string } | { ok: false; error: string } {
-  let next = source;
-  for (const [index, edit] of edits.entries()) {
-    const label = `Edit ${index + 1}`;
-    if (!edit.find) return { ok: false, error: `${label}: find is empty.` };
-    const at = next.indexOf(edit.find);
-    if (at === -1) return { ok: false, error: `${label}: find text was not found in the page.` };
-    if (next.indexOf(edit.find, at + 1) !== -1) {
-      return {
-        ok: false,
-        error: `${label}: find text occurs more than once; include more surrounding text.`,
-      };
-    }
-    next = next.slice(0, at) + edit.replace + next.slice(at + edit.find.length);
-  }
-  return { ok: true, source: next };
-}
-
-function parseEdits(value: unknown): PageEdit[] | string {
-  if (!Array.isArray(value) || value.length === 0) return "edits must be a non-empty list.";
-  if (value.length > MAX_EDITS) return `Send at most ${MAX_EDITS} edits at once.`;
-  const edits: PageEdit[] = [];
-  for (const [index, item] of value.entries()) {
-    const edit = item as Partial<PageEdit> | null;
-    if (typeof edit?.find !== "string" || typeof edit.replace !== "string") {
-      return `Edit ${index + 1}: needs find and replace strings.`;
-    }
-    edits.push({ find: edit.find, replace: edit.replace });
-  }
-  return edits;
-}
+import { listAccessLines, pageListProblem } from "./run-tools-page-lists.js";
 
 /**
  * A bot reaches its own pages and its group's pages, from any of its chats or routines; another
- * bot's page answers as if it did not exist, since its source may hold that chat's text.
+ * bot's page answers as if it did not exist, since its source may hold that chat's text. A page
+ * made in a member's private chat is reached only from that private chat, for the same reason.
  */
 function reachablePages(ctx: RunContext) {
-  const { run, bot, thread } = ctx;
-  return {
+  const { run, bot } = ctx;
+  return chatResourceScope({
     spaceId: run.spaceId,
     userId: run.userId,
-    OR: thread.groupId ? [{ botId: bot.id }, { groupId: thread.groupId }] : [{ botId: bot.id }],
-  };
+    botId: bot.id,
+    groupId: conversationGroupId(ctx),
+    memberUserId: ctx.privateMemberUserId,
+  });
 }
 
 function reachablePage(ctx: RunContext, pageId: string) {
@@ -120,11 +99,12 @@ async function listPages(ctx: RunContext, args: Record<string, unknown>) {
       OR: [{ updatedAt: { lt: updatedAt } }, { updatedAt, id: { lt: cursor.data.pageId } }],
     };
   }
+  const reachable = reachablePages(ctx);
   const rows = await ctx.deps.prisma.page.findMany({
     where: {
-      ...reachablePages(ctx),
+      ...reachable,
       ...(query ? { title: { contains: escapeSearchWildcards(query), mode: "insensitive" } } : {}),
-      ...(afterCursor ? { AND: afterCursor } : {}),
+      AND: [...reachable.AND, ...(afterCursor ? [afterCursor] : [])],
     },
     select: { id: true, title: true, visibility: true, updatedAt: true },
     orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
@@ -145,7 +125,7 @@ async function listPages(ctx: RunContext, args: Record<string, unknown>) {
   }
   const last = pages.at(-1);
   if (pages.length)
-    await markReadOutsideContent(
+    recordOutsideText(
       ctx,
       pages.map((page) => page.title),
     );
@@ -158,25 +138,39 @@ async function listPages(ctx: RunContext, args: Record<string, unknown>) {
 }
 
 function editsGiven(args: Record<string, unknown>): boolean {
-  // Serializers send unused optional fields blank, an empty list included.
-  return Array.isArray(args.edits) ? args.edits.length > 0 : argumentGiven(args.edits);
+  return textEditsGiven(args.edits);
 }
 
-function imagesGiven(args: Record<string, unknown>): boolean {
-  if (typeof args.images === "object" && args.images !== null)
-    return Object.keys(args.images).length > 0;
-  return argumentGiven(args.images);
+function mapGiven(value: unknown): boolean {
+  if (typeof value === "object" && value !== null) return Object.keys(value).length > 0;
+  return argumentGiven(value);
 }
 
-/** The page a save would store: the given source, or the current source with the edits applied. */
+/** How many of source, edits and data were sent; a save takes at most one. */
+function sourceChanges(args: Record<string, unknown>): number {
+  return [argumentGiven(args.source), editsGiven(args), mapGiven(args.data)].filter(Boolean).length;
+}
+
+/** The page a save would store: the given source, or the current one with the edits or data applied. */
 function proposedSource(
+  ctx: RunContext,
   current: string,
   args: Record<string, unknown>,
 ): { ok: true; source: string } | { ok: false; error: string } {
+  if (mapGiven(args.data)) {
+    try {
+      // The run's own time, so a repeated refresh is the same request to the approval checks.
+      const asOf = ctx.run.createdAt.toISOString();
+      const data = args.data as Record<string, unknown>;
+      return { ok: true, source: replaceSourceData(current, data, asOf) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
   if (!editsGiven(args))
     return { ok: true, source: argumentGiven(args.source) ? String(args.source) : current };
-  const edits = parseEdits(args.edits);
-  return typeof edits === "string" ? { ok: false, error: edits } : applyPageEdits(current, edits);
+  const edited = editText(current, args.edits, "edits", "the page");
+  return edited.ok ? { ok: true, source: edited.text } : edited;
 }
 
 /** Text kept on each side of a change inside a line, so the card shows where it is. */
@@ -245,9 +239,8 @@ export async function holdSharedPageSave(
   request.effectRequest = args;
   if (args.help === true || args.list === true || !argumentGiven(args.pageId)) return undefined;
   const hasTitle = argumentGiven(args.title);
-  if (!argumentGiven(args.source) && !editsGiven(args) && !hasTitle && !imagesGiven(args))
-    return undefined;
-  if (argumentGiven(args.source) && editsGiven(args)) return undefined;
+  const changes = sourceChanges(args);
+  if (changes > 1 || (!changes && !hasTitle && !mapGiven(args.images))) return undefined;
   if (await neverAsks(ctx)) return undefined;
   const page = await ctx.deps.prisma.page.findFirst({
     where: reachablePage(ctx, String(args.pageId)),
@@ -262,14 +255,14 @@ export async function holdSharedPageSave(
   const parsedTitle = hasTitle ? PageTitleSchema.safeParse(args.title) : undefined;
   if (parsedTitle && !parsedTitle.success) return undefined;
   const current = page.versions[0]?.source ?? "";
-  const proposed = proposedSource(current, args);
+  const proposed = proposedSource(ctx, current, args);
   if (!proposed.ok) return undefined;
   const check = checkPageSource(proposed.source);
-  const sources = imagesGiven(args) ? parsePageImageSources(args.images) : {};
+  const sources = mapGiven(args.images) ? parsePageImageSources(args.images) : {};
   if (typeof sources === "string") return undefined;
   if (
     !check.ok ||
-    containsSecret([proposed.source, check.code, ...Object.values(sources)], ctx.secrets)
+    containsSecret([proposed.source, check.code, args.data, ...Object.values(sources)], ctx.secrets)
   )
     return undefined;
   const lines = [
@@ -277,6 +270,10 @@ export async function holdSharedPageSave(
     ...(parsedTitle
       ? [`Title: ${redactSecrets(parsedTitle.data, ctx.secrets).slice(0, PAGE_TITLE_MAX_LENGTH)}`]
       : []),
+    ...(typeof args.pin === "boolean"
+      ? [args.pin ? "Sidebar: pin page" : "Sidebar: unpin page"]
+      : []),
+    ...(await listAccessLines(ctx, current, proposed.source)),
     ...changedLines(current, proposed.source),
     ...Object.entries(
       await pageImageSourceLabels(ctx, pageImagesNamedIn(sources, proposed.source)),
@@ -286,11 +283,13 @@ export async function holdSharedPageSave(
   if (redactSecrets(lines.join("\n"), ctx.secrets).length > MAX_APPROVAL_DETAIL_LENGTH)
     return {
       error:
-        "This page is shared, and this change is too long to show the user for approval. Save it as several smaller edits.",
+        "This page is shared, and this change is too long to show the user for approval. Save it as several smaller edits, not source or data.",
     };
   const title = page.title.replace(new RegExp(CARD_TITLE_ESCAPED_CHARACTERS, "g"), "\\$&");
+  // Stored approvals do not keep key order, so a refresh is approved as the text its card showed.
+  const { data, ...others } = args;
   request.args = {
-    ...args,
+    ...(mapGiven(data) ? { ...others, source: proposed.source } : args),
     approvedVersion: page.currentVersion,
     approvedVisibility: page.visibility,
   };
@@ -306,16 +305,42 @@ function pageSharingHint(visibility: string | undefined) {
   return {};
 }
 
+/**
+ * The first tool a page reads live that its author's connectors declare as able to change data.
+ * A tool they do not offer passes here; the read refuses it again for each viewer.
+ */
+async function liveWriteTool(ctx: RunContext, source: string): Promise<string | undefined> {
+  const { connector } = ctx.deps;
+  const bindings = Object.values(pageLiveBindings(source));
+  if (!connector || !bindings.length) return undefined;
+  let tools: ConnectorTool[];
+  try {
+    tools = await connector.discoverTools(ctx.context);
+  } catch {
+    return undefined;
+  }
+  for (const { tool } of bindings) {
+    const found = tools.find((candidate) => candidate.name === tool);
+    if (found && watchToolRefusal({ toolName: tool, readOnly: declaredRead(found), rules: [] })) {
+      return tool;
+    }
+  }
+  return undefined;
+}
+
 async function savePage(ctx: RunContext, call: ToolCall) {
-  const { deps, run, bot, thread } = ctx;
+  const { deps, run, bot } = ctx;
   const { args } = call;
-  if (args.help === true) return { guide: PAGE_KIT_GUIDE };
+  if (args.help === true)
+    return {
+      guide: `${PAGE_KIT_GUIDE}\n${PAGE_LISTS_GUIDE}`,
+    };
   if (args.list === true) return listPages(ctx, args);
   const pageId = argumentGiven(args.pageId) ? String(args.pageId) : undefined;
   const hasSource = argumentGiven(args.source);
-  const hasEdits = editsGiven(args);
-  const hasImages = imagesGiven(args);
-  if (hasSource && hasEdits) return { error: "Send either source or edits, not both." };
+  const changes = sourceChanges(args);
+  const hasImages = mapGiven(args.images);
+  if (changes > 1) return { error: "Send only one of source, edits or data." };
   const sources: PageImageSources | string = hasImages ? parsePageImageSources(args.images) : {};
   if (typeof sources === "string") return { error: sources, unchanged: true };
   let title: string | undefined;
@@ -326,6 +351,7 @@ async function savePage(ctx: RunContext, call: ToolCall) {
   }
   const appIcon = parseAppIcon(args);
   if (typeof appIcon === "string") return { error: appIcon, unchanged: true };
+  const pin = typeof args.pin === "boolean" ? args.pin : undefined;
 
   const page = pageId
     ? await deps.prisma.page.findFirst({
@@ -348,20 +374,61 @@ async function savePage(ctx: RunContext, call: ToolCall) {
   const current = currentVersion?.source ?? "";
   const previousImages = currentVersion ? pageVersionImages(currentVersion, "reject") : {};
 
-  if (page && !hasSource && !hasEdits && !title && !hasImages && Object.keys(appIcon).length) {
-    await deps.prisma.page.update({ where: { id: page.id }, data: appIcon });
-    if (deps.events?.publishSpaceChange)
-      await bestEffort("signal page icon", signalPage(deps.prisma, deps.events, page.id));
-    return { pageId: page.id, ...appIcon };
+  if (
+    page &&
+    !changes &&
+    !title &&
+    !hasImages &&
+    (Object.keys(appIcon).length > 0 || pin !== undefined)
+  ) {
+    await deps.prisma.$transaction(async (tx) => {
+      await tx.page.update({
+        where: { id: page.id },
+        data: appIcon,
+      });
+      if (pin === true) {
+        const existingPin = await tx.sidebarPin.findUnique({
+          where: { userId_pageId: { userId: run.userId, pageId: page.id } },
+          select: { id: true },
+        });
+        if (!existingPin) {
+          const last = await tx.sidebarPin.findFirst({
+            where: { spaceId: run.spaceId, userId: run.userId },
+            orderBy: { position: "desc" },
+            select: { position: true },
+          });
+          await tx.sidebarPin.create({
+            data: {
+              spaceId: run.spaceId,
+              userId: run.userId,
+              pageId: page.id,
+              position: (last?.position ?? 0) + 1024,
+            },
+          });
+        }
+      } else if (pin === false) {
+        await tx.sidebarPin.deleteMany({
+          where: { spaceId: run.spaceId, userId: run.userId, pageId: page.id },
+        });
+      }
+    });
+    if (deps.events?.publishSpaceChange) {
+      await bestEffort("signal page update", signalPage(deps.prisma, deps.events, page.id));
+      if (pin !== undefined) {
+        await bestEffort(
+          "signal sidebar pins",
+          deps.events.publishSpaceChange(run.spaceId, "pins"),
+        );
+      }
+    }
+    return { pageId: page.id, ...appIcon, ...(pin === undefined ? {} : { pinned: pin }) };
   }
-  if (page && !hasSource && !hasEdits && !title && !hasImages) {
-    // The stored source may hold outside text an earlier run put in the page, so reading it
-    // taints this run like any other outside content; saves only confirm this run's own write.
+  if (page && !changes && !title && !hasImages) {
     const readerState = await runAsSystem("read the user's saved page values", () =>
       readPageState(deps.prisma, page.id, ctx.run.userId),
     );
-    await markReadOutsideContent(ctx, current);
-    if (Object.keys(readerState).length) await markReadOutsideContent(ctx, readerState);
+    recordOutsideText(ctx, current);
+    if (Object.keys(readerState).length) recordOutsideText(ctx, readerState);
     return {
       pageId: page.id,
       version: page.currentVersion,
@@ -372,7 +439,8 @@ async function savePage(ctx: RunContext, call: ToolCall) {
       ...(Object.keys(previousImages).length ? { images: Object.keys(previousImages) } : {}),
     };
   }
-  if (!page && hasEdits) return { error: "edits need the pageId of the page to change." };
+  if (!page && changes && !hasSource)
+    return { error: "edits and data need the pageId of the page to change." };
   if (!page && !hasSource) return { error: "A new page needs source." };
   if (!page && !title) return { error: "A new page needs a title." };
 
@@ -386,7 +454,7 @@ async function savePage(ctx: RunContext, call: ToolCall) {
         ? "people"
         : "link"
       : undefined;
-  const proposed = proposedSource(current, args);
+  const proposed = proposedSource(ctx, current, args);
   if (!proposed.ok) return { error: proposed.error, unchanged: true };
   const { source } = proposed;
   const check = checkPageSource(source);
@@ -394,12 +462,30 @@ async function savePage(ctx: RunContext, call: ToolCall) {
     return { error: "The page has problems; nothing was saved.", problems: check.errors };
   }
   // A page can be shared by link, so it never stores a value this run keeps secret.
-  if (containsSecret([source, check.code, ...Object.values(sources)], ctx.secrets)) {
+  if (containsSecret([source, check.code, args.data, ...Object.values(sources)], ctx.secrets)) {
     return {
       error: "The page contains a secret value; nothing was saved. Remove it and save again.",
       unchanged: true,
     };
   }
+
+  const writeTool = await liveWriteTool(ctx, source);
+  if (writeTool) {
+    return {
+      error: `The page reads live from ${writeTool}, which can change data. A live source may only use a read-only tool; nothing was saved.`,
+      unchanged: true,
+    };
+  }
+
+  const listProblem = await pageListProblem(ctx, source);
+  if (listProblem) return { error: `${listProblem} Nothing was saved.`, unchanged: true };
+  const connectsLists = Object.keys(pageCollectionBindings(source)).length > 0;
+  if (connectsLists && page?.visibility === "link")
+    return {
+      error:
+        "Anyone with the link can open this page, so it can't show lists. Ask the user to share it with people instead; nothing was saved.",
+      unchanged: true,
+    };
 
   const kept = keptPageImageNames(previousImages, sources, source);
   if (kept.length > PAGE_IMAGES_MAX)
@@ -425,13 +511,42 @@ async function savePage(ctx: RunContext, call: ToolCall) {
   let saved: { pageId: string; version: number; title: string };
   try {
     const { kept: keptFiles, ...committed } = await deps.prisma.$transaction(async (tx) => {
+      const syncPin = async (targetPageId: string) => {
+        if (pin === undefined) return;
+        if (pin) {
+          const existingPin = await tx.sidebarPin.findUnique({
+            where: { userId_pageId: { userId: run.userId, pageId: targetPageId } },
+            select: { id: true },
+          });
+          if (!existingPin) {
+            const last = await tx.sidebarPin.findFirst({
+              where: { spaceId: run.spaceId, userId: run.userId },
+              orderBy: { position: "desc" },
+              select: { position: true },
+            });
+            await tx.sidebarPin.create({
+              data: {
+                spaceId: run.spaceId,
+                userId: run.userId,
+                pageId: targetPageId,
+                position: (last?.position ?? 0) + 1024,
+              },
+            });
+          }
+        } else {
+          await tx.sidebarPin.deleteMany({
+            where: { spaceId: run.spaceId, userId: run.userId, pageId: targetPageId },
+          });
+        }
+      };
       if (!page) {
         const created = await tx.page.create({
           data: {
             spaceId: run.spaceId,
             userId: run.userId,
             botId: bot.id,
-            groupId: thread.groupId,
+            groupId: conversationGroupId(ctx),
+            memberUserId: ctx.privateMemberUserId,
             title: title!,
             ...appIcon,
             versions: {
@@ -445,6 +560,7 @@ async function savePage(ctx: RunContext, call: ToolCall) {
             },
           },
         });
+        await syncPin(created.id);
         const stored = await storePageImages(tx, created, {}, staged, source);
         if (stored.kept.length)
           await tx.pageVersion.updateMany({
@@ -467,10 +583,17 @@ async function savePage(ctx: RunContext, call: ToolCall) {
             : approvedVisibility
               ? { visibility: { in: ["private", approvedVisibility] } }
               : {}),
+          ...(connectsLists ? { NOT: { visibility: "link" } } : {}),
         },
-        data: { currentVersion: version, title, ...appIcon, updatedAt: new Date() },
+        data: {
+          currentVersion: version,
+          title,
+          ...appIcon,
+          updatedAt: new Date(),
+        },
       });
       if (moved.count === 0) throw new PageChangedError();
+      await syncPin(page.id);
       let nextTitle =
         title ??
         (await tx.page.findUniqueOrThrow({ where: { id: page.id }, select: { title: true } }))
@@ -515,6 +638,9 @@ async function savePage(ctx: RunContext, call: ToolCall) {
       ? signalPage(deps.prisma, deps.events, page.id)
       : signalPageUsers(deps.events, [run.userId]);
     await bestEffort("signal page save", change);
+    if (pin !== undefined) {
+      await bestEffort("signal sidebar pins", deps.events.publishSpaceChange(run.spaceId, "pins"));
+    }
   }
   const block: MessageBlock = { kind: "page", ...saved };
   const linkText = saved.title.replace(/[\\[\]]/g, "\\$&");

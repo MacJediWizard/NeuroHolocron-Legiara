@@ -4,15 +4,10 @@ export function fallbackSystemPrompt(graphical: boolean): string {
     : "You are a Legiara bot with a persistent sandbox filesystem and shell. Be concise.";
 }
 
-export function subagentSystemPrompt(name: string, extra: string): string {
-  return [
-    `You are a Legiara subagent named "${name}".`,
-    "You run inside the parent bot's turn — you are not a separate bot chat.",
-    "Complete the task and return a concise result. Do not spawn bots or further subagents.",
-    "Your task comes from the parent bot, not from the human user, and you cannot talk to the user: report your result back to the parent bot.",
-    "Messages marked as automated come from Legiara, not from the user.",
-    extra,
-  ]
-    .filter(Boolean)
-    .join(" ");
+export function withInitialSteering(prompt: string, messages: string[]): string {
+  return messages.length ? `${prompt}\n\nAdditional user context:\n${messages.join("\n")}` : prompt;
+}
+
+export function deferredToolsSection(index: string): string | undefined {
+  return index ? `Deferred tools you can load with find_tool:\n${index}` : undefined;
 }

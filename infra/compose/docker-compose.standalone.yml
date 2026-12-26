@@ -6,10 +6,15 @@ services:
   postgres:
     image: ${POSTGRES_IMAGE:-postgres:16@sha256:e17e86066e5ef83e0952a9347f5c792b7ece00972e2aa787a6986f471b3dd3d5}
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
-    pids_limit: 200
-    mem_limit: 2g
+    pids_limit: 512
+    mem_limit: ${POSTGRES_MEMORY_LIMIT:-2g}
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-rakazo}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
@@ -22,7 +27,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - pg_isready -U ${POSTGRES_USER:-rakazo} -d ${POSTGRES_DB:-rakazo}
+        - pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-rakazo} -d ${POSTGRES_DB:-rakazo}
       interval: 5s
       timeout: 5s
       retries: 20
@@ -42,6 +47,11 @@ services:
       - "true"
     network_mode: none
     restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
   data-init:
     image: ${BUSYBOX_IMAGE:-busybox:1}
     command:
@@ -62,11 +72,21 @@ services:
       - +
     network_mode: none
     restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     volumes:
       - appdata:/data
   supervisor:
     image: ${RAKAZO_IMAGE:-ghcr.io/macjediwizard/neuroholocron-legiara/app}:${RAKAZO_IMAGE_TAG:-latest}
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     command:
       - pnpm
       - --filter
@@ -76,6 +96,7 @@ services:
     user: root
     security_opt:
       - no-new-privileges:true
+      - label=disable
     pids_limit: 256
     mem_limit: 512m
     environment:
@@ -87,6 +108,7 @@ services:
       DOCKER_SOCKET: /var/run/docker.sock
       RAKAZO_COMPUTER_IMAGE: ${RAKAZO_COMPUTER_IMAGE:-ghcr.io/macjediwizard/neuroholocron-legiara/computer}:${RAKAZO_COMPUTER_IMAGE_TAG:-latest}
       RAKAZO_COMPUTER_MEMORY: ${RAKAZO_COMPUTER_MEMORY:-2g}
+      RAKAZO_COMPUTER_SWAP: ${RAKAZO_COMPUTER_SWAP:-0}
       RAKAZO_COMPUTER_CPUS: ${RAKAZO_COMPUTER_CPUS:-2}
       RAKAZO_COMPUTER_PIDS_LIMIT: ${RAKAZO_COMPUTER_PIDS_LIMIT:-2048}
       SANDBOX_COMMAND_TIMEOUT_MS: ${SANDBOX_COMMAND_TIMEOUT_MS:-300000}
@@ -96,6 +118,7 @@ services:
       SANDBOX_SCREEN_NETWORK: isolated
       SANDBOX_COMPUTER_EGRESS: ${SANDBOX_COMPUTER_EGRESS:-auto}
       SANDBOX_COMPUTER_DNS: ${SANDBOX_COMPUTER_DNS:-}
+      SANDBOX_COMPUTER_SUBNETS: ${SANDBOX_COMPUTER_SUBNETS:-}
       SANDBOX_COMPUTER_MOUNTS: ${SANDBOX_COMPUTER_MOUNTS:-}
       SANDBOX_COMPUTER_GPU: ${SANDBOX_COMPUTER_GPU:-}
       SANDBOX_COMPUTER_COMPUTE_GPUS: ${SANDBOX_COMPUTER_COMPUTE_GPUS:-}
@@ -142,6 +165,11 @@ services:
       - pnpm
       - db:deploy
     restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -151,6 +179,7 @@ services:
     environment:
       DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-rakazo}
       DATABASE_MIGRATION_URL: postgres://${POSTGRES_USER:-rakazo}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-rakazo}
+      RAKAZO_DEPLOYED_MIGRATIONS:
     networks:
       - data
     depends_on:
@@ -167,18 +196,24 @@ services:
   api:
     image: ${RAKAZO_IMAGE:-ghcr.io/macjediwizard/neuroholocron-legiara/app}:${RAKAZO_IMAGE_TAG:-latest}
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     working_dir: /app/apps/api
     command:
       - node
       - --enable-source-maps
       - dist/index.js
+    stop_grace_period: 30s
     init: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     pids_limit: 256
-    mem_limit: 1536m
+    mem_limit: ${RAKAZO_API_MEMORY_LIMIT:-1536m}
     extra_hosts:
       - host.docker.internal:host-gateway
     environment:
@@ -186,6 +221,7 @@ services:
       DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-rakazo}
       REALTIME_DATABASE_URL:
       DB_POOL_MAX:
+      DB_POOL_IDLE_MS:
       DATA_DIR: /data
       ENCRYPTION_KEY:
       ENCRYPTION_MASTER_KEYS:
@@ -207,6 +243,15 @@ services:
       OBJECT_STORAGE_CLIENT_ID:
       OBJECT_STORAGE_CERTIFICATE:
       OBJECT_STORAGE_FEDERATED_TOKEN_FILE:
+      HOME_STORAGE:
+      HOME_STORAGE_COMPRESSION:
+      HOME_STORAGE_INCREMENTAL:
+      REMOTE_DISK_PROVIDER:
+      REMOTE_DISK_API_KEY:
+      REMOTE_DISK_REGION:
+      REMOTE_DISK_PREFIX:
+      REMOTE_DISK_ENDPOINT:
+      REMOTE_DISK_OBJECT_ENDPOINT:
       WAKEUP_DRIVER: graphile
       AGENT_RUNTIME: pi
       API_URL: ${API_URL:-${RAKAZO_PUBLIC_URL:-http://127.0.0.1:5173}}
@@ -218,6 +263,11 @@ services:
       AUTH_RATE_LIMIT_ENABLED:
       USER_DEVICES_ENABLED:
       RAKAZO_MESSAGE_USER_MAX_CHARS:
+      RAKAZO_BOT_MEMORY_MAX_KB:
+      RAKAZO_EMBEDDING_MODEL:
+      RAKAZO_EMBEDDING_BASE_URL:
+      RAKAZO_EMBEDDING_API_KEY:
+      RAKAZO_MAX_PARALLEL_SUBAGENTS:
       TEACH_RECORDING_TTL_MS:
       STUCK_WORK_NOTIFY_AFTER_MS:
       STUCK_WORK_EXPIRE_AFTER_MS:
@@ -240,6 +290,7 @@ services:
       APNS_VOIP_PRIVATE_KEY:
       APNS_VOIP_ENVIRONMENT:
       APNS_VOIP_BUNDLE_ID:
+      APNS_VOIP_ADDITIONAL_BUNDLE_IDS:
       SECRET_STORE: ${SECRET_STORE:-encrypted}
       INFISICAL_URL: ${INFISICAL_URL:-}
       INFISICAL_ALLOW_INSECURE_HTTP: ${INFISICAL_ALLOW_INSECURE_HTTP:-false}
@@ -271,6 +322,8 @@ services:
       OTEL_EXPORTER_OTLP_TRACES_PROTOCOL:
       OTEL_SERVICE_NAME:
       OTEL_CAPTURE_CONTENT:
+      EXPERIMENTS:
+      BROWSER_SYNC_ENABLED:
       ANALYTICS_PROVIDER:
       ANALYTICS_HOST:
       ANALYTICS_KEY:
@@ -284,6 +337,8 @@ services:
       ANTHROPIC_API_KEY:
       TYPESAFE_API_KEY:
       MAX_TOOL_CALLS_PER_TURN:
+      CODE_MODE_DENO:
+      CODE_MODE_BOT_IDS:
       MODEL_STREAM_MAX_RETRIES:
       MODEL_STREAM_TIMEOUT_MS:
       MODEL_CONNECT_TIMEOUT_MS:
@@ -296,6 +351,7 @@ services:
       RAKAZO_LOCAL_VISION_MODELS:
       RAKAZO_LOCAL_REASONING_MODELS:
       RAKAZO_LOCAL_CONTEXT_WINDOW:
+      RAKAZO_REPLAYED_TOOL_TEXT_BUDGET_BYTES:
       RAKAZO_LOCAL_MAX_TOKENS:
       RAKAZO_LOCAL_TOKENS_PER_MINUTE:
       RAKAZO_LOCAL_PROMPT_CACHE:
@@ -307,6 +363,7 @@ services:
       RAKAZO_AUTO_REVIEW_MODEL:
       RAKAZO_AUTO_REVIEW_MIN_CONFIDENCE:
       RAKAZO_AUTO_REVIEW_TIMEOUT_MS:
+      RAKAZO_CREDENTIAL_PROVIDER_ORIGINS:
       RELEASE_WATCH_EVAL_MODEL:
       FISH_TTS_MODEL:
       FISH_ASR_MODEL:
@@ -331,12 +388,25 @@ services:
       MEETING_SIGNING_KEY:
       MEETING_PUBLIC_ORIGIN:
       MEETING_LIVE_VOICE:
+      MEETING_CALENDAR_PROVIDER:
       MEETING_CALENDAR_CLIENT_ID:
       MEETING_CALENDAR_CLIENT_SECRET:
       MEETING_CALENDAR_WEBHOOK_SECRET:
+      TELEPHONY_PROVIDER:
+      TELEPHONY_ACCOUNT_ID:
+      TELEPHONY_API_KEY:
+      TELEPHONY_API_SECRET:
+      TELEPHONY_WEBHOOK_SECRET:
+      TELEPHONY_SPACE_IDS:
+      TELEPHONY_MAX_NUMBERS:
+      TELEPHONY_DAILY_CALLS:
+      TELEPHONY_MAX_CALL_MINUTES:
       PAID_SERVICES_PROVIDER:
       PAID_SERVICES_API_KEY:
       PAID_SERVICES_BASE_URL:
+      CREDENTIAL_PROXY_PROVIDER:
+      CREDENTIAL_PROXY_ALLOW_INSECURE_HTTP:
+      CREDENTIAL_PROXY_BASE_URL:
       AI_GATEWAY_API_KEY:
       ANTHROPIC_AUTH_TOKEN:
       ANTHROPIC_FEDERATION_RULE_ID:
@@ -396,6 +466,11 @@ services:
       GOOGLE_CLOUD_PROJECT:
       GCLOUD_PROJECT:
       GOOGLE_CLOUD_LOCATION:
+      GMAIL_OAUTH_CLIENT_ID:
+      GMAIL_OAUTH_CLIENT_SECRET:
+      GMAIL_PUBSUB_TOPIC:
+      GMAIL_PUBSUB_AUDIENCE:
+      GMAIL_PUBSUB_SERVICE_ACCOUNT:
       SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-docker}
       SANDBOX_SUPERVISOR_URL: http://supervisor:7091
       SANDBOX_SUPERVISOR_TOKEN: ${SANDBOX_SUPERVISOR_TOKEN:-}
@@ -403,9 +478,11 @@ services:
       SANDBOX_HOST_TOKEN: ${SANDBOX_HOST_TOKEN:-}
       SANDBOX_COMMAND_TIMEOUT_MS:
       SANDBOX_IDLE_MS:
+      ROUTINE_SANDBOX_IDLE_MS:
       SANDBOX_MAX_COMPUTERS_PER_USER:
       COMPUTER_DEFAULT_MODE:
       COMPUTER_MAX_ACTIVE_MS:
+      COMPUTER_BACKGROUND_WORK_MAX_ACTIVE_MS:
       COMPUTER_MAX_ACTIVE_UNBILLED_MS:
       BROWSER_PROVIDER:
       NOVITA_API_KEY:
@@ -422,6 +499,8 @@ services:
       BOXD_API_KEY:
       BOXD_ORG:
       INSTABOX_API_KEY:
+      INTEGRATIONS_CATALOG_URL:
+      DIGITALOCEAN_TOKEN:
       RAILWAY_API_TOKEN:
       RAILWAY_ENVIRONMENT_ID:
       RAILWAY_SANDBOX_REGION:
@@ -443,6 +522,11 @@ services:
       INCUS_SANDBOX_CPU_LIMIT:
       INCUS_SANDBOX_MEMORY_LIMIT:
       INCUS_SANDBOX_PROCESS_LIMIT:
+      EXE_SANDBOX_KEY:
+      EXE_SANDBOX_TAG:
+      EXE_SANDBOX_COMPUTER_IMAGE:
+      EXE_SANDBOX_CPUS:
+      EXE_SANDBOX_MEMORY:
       CREATEOS_SANDBOX_API_KEY:
       CREATEOS_SANDBOX_BASE_URL:
       CREATEOS_SANDBOX_ROOTFS:
@@ -453,14 +537,23 @@ services:
       PAYMENT_WALLET_CLIENT_ID: ${PAYMENT_WALLET_CLIENT_ID:-}
       CURSOR_API_KEY: ${CURSOR_API_KEY:-}
       WEB_PROVIDER:
+      WEB_SEARCH_API_KEY:
+      WEB_SEARCH_URL:
       KEENABLE_API_KEY:
       PARALLEL_API_KEY:
       COMPOSIO_API_KEY:
+      COMPOSIO_WEBHOOK_SECRET:
       PLUGIN_GITHUB_TOKEN:
       PIPEDREAM_CLIENT_ID:
       PIPEDREAM_CLIENT_SECRET:
       PIPEDREAM_PROJECT_ID:
       PIPEDREAM_ENVIRONMENT:
+      PIPEDREAM_WEBHOOK_SECRET:
+      GITHUB_APP_SLUG:
+      GITHUB_APP_CLIENT_ID:
+      GITHUB_APP_CLIENT_SECRET:
+      GITHUB_APP_WEBHOOK_SECRET:
+      DIGITALOCEAN_ACTION_GATEWAY_TOKEN:
       MCP_STDIO_ENABLED:
       MCP_STDIO_ALLOWED_COMMANDS:
       MCP_STDIO_INSTALL_TIMEOUT_MS:
@@ -471,6 +564,7 @@ services:
       MCP_MAX_PAGES:
       MCP_PACKAGES_DIR:
       MCP_ALLOW_PRIVATE_ENDPOINT:
+      MCP_OAUTH_DEFAULT_CLIENTS:
       MESSAGING_OPEN_SIGNUP:
       SENDBLUE_API_KEY_ID:
       SENDBLUE_API_SECRET:
@@ -494,11 +588,23 @@ services:
       TELEGRAM_BOT_TOKEN:
       TELEGRAM_WEBHOOK_SECRET_TOKEN:
       TELEGRAM_GROUPS:
+      TELEGRAM_BUSINESS_MODE:
       LARK_APP_ID:
       LARK_APP_SECRET:
       LARK_VERIFICATION_TOKEN:
       LARK_ENCRYPT_KEY:
       LARK_DOMAIN:
+      LINQ_API_KEY:
+      LINQ_SIGNING_SECRET:
+      LINQ_PHONE_NUMBER:
+      LINQ_API_URL:
+      LINQ_WHATSAPP_API_KEY:
+      LINQ_WHATSAPP_SIGNING_SECRET:
+      LINQ_WHATSAPP_PREVIOUS_SIGNING_SECRET:
+      LINQ_WHATSAPP_PHONE_NUMBER:
+      LINQ_WHATSAPP_ALLOWED_MARKETS:
+      LINQ_WHATSAPP_ALLOWED_RECIPIENTS:
+      LINQ_WHATSAPP_API_URL:
       PHOTON_PROJECT_ID:
       PHOTON_PROJECT_SECRET:
       PHOTON_WEBHOOK_SECRET:
@@ -517,13 +623,16 @@ services:
       WEB_ORIGIN: ${WEB_ORIGIN:-${RAKAZO_PUBLIC_URL:-http://127.0.0.1:5173}}
       RAKAZO_EXTRA_AUTH_ORIGINS:
       AUTH_PASSWORD_ENABLED: ${AUTH_PASSWORD_ENABLED:-true}
+      AUTH_SOCIAL_ENABLED: ${AUTH_SOCIAL_ENABLED:-}
       AUTH_BREACHED_PASSWORD_CHECK_ENABLED: ${AUTH_BREACHED_PASSWORD_CHECK_ENABLED:-false}
       PASSKEY_APPLE_APP_IDS:
       PASSKEY_ANDROID_CERT_SHA256:
+      PASSKEY_ANDROID_PACKAGE:
       COMPUTER_SETTINGS_ENABLED:
       TRUSTED_PROXIES:
       CLIENT_IP_HEADER:
       OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_DISCOVERY_URL: ${OIDC_DISCOVERY_URL:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       OIDC_NAME: ${OIDC_NAME:-SSO}
@@ -538,22 +647,29 @@ services:
       APPLE_KEY_ID: ${APPLE_KEY_ID:-}
       APPLE_PRIVATE_KEY: ${APPLE_PRIVATE_KEY:-}
       APPLE_PRIVATE_KEY_FILE: ${APPLE_PRIVATE_KEY_FILE:-}
+      AUTH_ENROLLMENT_ORGANIZATION_ID: ${AUTH_ENROLLMENT_ORGANIZATION_ID:-}
       SCIM_BEARER_TOKEN: ${SCIM_BEARER_TOKEN:-}
       SIGNUPS_ENABLED:
+      RAKAZO_FIRST_ACCOUNT_SETUP:
       SIGNUP_ALLOWLIST:
+      BLOCK_DISPOSABLE_EMAILS:
       SCREEN_PROXY_SECRET: ${SCREEN_PROXY_SECRET:-}
       RAKAZO_DESKTOP_STACK_TOKEN: ${RAKAZO_DESKTOP_STACK_TOKEN:-}
+      RAKAZO_DESKTOP_PHONE_PAIRING: ${RAKAZO_DESKTOP_PHONE_PAIRING:-}
       RAKAZO_GIT_SHA:
+      RELEASE_CHECK_ENABLED:
       SENTRY_BROWSER_DSN: ${SENTRY_BROWSER_DSN:-}
       PRIVACY_POLICY_URL:
       INBOUND_EMAIL_SECRET:
-      EXPERIMENTS:
+      STORE_BILLING_CONFIG:
+      APP_STORE_BILLING_CONFIG:
       STRIPE_SECRET_KEY:
       STRIPE_WEBHOOK_SECRET:
       STRIPE_PRICE_ID:
       DUB_API_KEY:
       CRISP_WEBSITE_ID:
-      INTEGRATIONS_CATALOG_URL:
+      PLUGIN_REGISTRIES_ENABLED:
+      PLUGIN_SHARE_CARDS_URL:
       TEAM_CHAT_BOT_ID:
       SLACK_RAKAZO_BOT_ID:
       SPACE_TEARDOWN_TIMEOUT_MS:
@@ -563,6 +679,10 @@ services:
       CREDIT_CODES:
       DEPLOYMENT_VOICE:
       VOICE_SUMMARY_MIN_CHARS:
+      MAX_API_KEYS_PER_ACCOUNT:
+      API_KEY_REQUESTS_PER_MINUTE:
+      RAKAZO_UPDATER_URL: ""
+      RAKAZO_UPDATER_TOKEN: ""
     ports:
       - 127.0.0.1:${RAKAZO_API_PORT:-3100}:3100
     volumes:
@@ -599,6 +719,11 @@ services:
   worker:
     image: ${RAKAZO_IMAGE:-ghcr.io/macjediwizard/neuroholocron-legiara/app}:${RAKAZO_IMAGE_TAG:-latest}
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     working_dir: /app/apps/worker
     command:
       - node
@@ -621,7 +746,7 @@ services:
     cap_drop:
       - ALL
     pids_limit: 512
-    mem_limit: 2g
+    mem_limit: ${RAKAZO_WORKER_MEMORY_LIMIT:-2g}
     extra_hosts:
       - host.docker.internal:host-gateway
     environment:
@@ -629,6 +754,7 @@ services:
       DATABASE_URL: postgres://rakazo_app:${POSTGRES_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-rakazo}
       REALTIME_DATABASE_URL:
       DB_POOL_MAX:
+      DB_POOL_IDLE_MS:
       DATA_DIR: /data
       ENCRYPTION_KEY:
       ENCRYPTION_MASTER_KEYS:
@@ -650,6 +776,15 @@ services:
       OBJECT_STORAGE_CLIENT_ID:
       OBJECT_STORAGE_CERTIFICATE:
       OBJECT_STORAGE_FEDERATED_TOKEN_FILE:
+      HOME_STORAGE:
+      HOME_STORAGE_COMPRESSION:
+      HOME_STORAGE_INCREMENTAL:
+      REMOTE_DISK_PROVIDER:
+      REMOTE_DISK_API_KEY:
+      REMOTE_DISK_REGION:
+      REMOTE_DISK_PREFIX:
+      REMOTE_DISK_ENDPOINT:
+      REMOTE_DISK_OBJECT_ENDPOINT:
       WAKEUP_DRIVER: graphile
       AGENT_RUNTIME: pi
       API_URL: ${API_URL:-${RAKAZO_PUBLIC_URL:-http://127.0.0.1:5173}}
@@ -661,6 +796,11 @@ services:
       AUTH_RATE_LIMIT_ENABLED:
       USER_DEVICES_ENABLED:
       RAKAZO_MESSAGE_USER_MAX_CHARS:
+      RAKAZO_BOT_MEMORY_MAX_KB:
+      RAKAZO_EMBEDDING_MODEL:
+      RAKAZO_EMBEDDING_BASE_URL:
+      RAKAZO_EMBEDDING_API_KEY:
+      RAKAZO_MAX_PARALLEL_SUBAGENTS:
       TEACH_RECORDING_TTL_MS:
       STUCK_WORK_NOTIFY_AFTER_MS:
       STUCK_WORK_EXPIRE_AFTER_MS:
@@ -683,6 +823,7 @@ services:
       APNS_VOIP_PRIVATE_KEY:
       APNS_VOIP_ENVIRONMENT:
       APNS_VOIP_BUNDLE_ID:
+      APNS_VOIP_ADDITIONAL_BUNDLE_IDS:
       SECRET_STORE: ${SECRET_STORE:-encrypted}
       INFISICAL_URL: ${INFISICAL_URL:-}
       INFISICAL_ALLOW_INSECURE_HTTP: ${INFISICAL_ALLOW_INSECURE_HTTP:-false}
@@ -714,6 +855,8 @@ services:
       OTEL_EXPORTER_OTLP_TRACES_PROTOCOL:
       OTEL_SERVICE_NAME:
       OTEL_CAPTURE_CONTENT:
+      EXPERIMENTS:
+      BROWSER_SYNC_ENABLED:
       ANALYTICS_PROVIDER:
       ANALYTICS_HOST:
       ANALYTICS_KEY:
@@ -727,6 +870,8 @@ services:
       ANTHROPIC_API_KEY:
       TYPESAFE_API_KEY:
       MAX_TOOL_CALLS_PER_TURN:
+      CODE_MODE_DENO:
+      CODE_MODE_BOT_IDS:
       MODEL_STREAM_MAX_RETRIES:
       MODEL_STREAM_TIMEOUT_MS:
       MODEL_CONNECT_TIMEOUT_MS:
@@ -739,6 +884,7 @@ services:
       RAKAZO_LOCAL_VISION_MODELS:
       RAKAZO_LOCAL_REASONING_MODELS:
       RAKAZO_LOCAL_CONTEXT_WINDOW:
+      RAKAZO_REPLAYED_TOOL_TEXT_BUDGET_BYTES:
       RAKAZO_LOCAL_MAX_TOKENS:
       RAKAZO_LOCAL_TOKENS_PER_MINUTE:
       RAKAZO_LOCAL_PROMPT_CACHE:
@@ -750,6 +896,7 @@ services:
       RAKAZO_AUTO_REVIEW_MODEL:
       RAKAZO_AUTO_REVIEW_MIN_CONFIDENCE:
       RAKAZO_AUTO_REVIEW_TIMEOUT_MS:
+      RAKAZO_CREDENTIAL_PROVIDER_ORIGINS:
       RELEASE_WATCH_EVAL_MODEL:
       FISH_TTS_MODEL:
       FISH_ASR_MODEL:
@@ -774,12 +921,25 @@ services:
       MEETING_SIGNING_KEY:
       MEETING_PUBLIC_ORIGIN:
       MEETING_LIVE_VOICE:
+      MEETING_CALENDAR_PROVIDER:
       MEETING_CALENDAR_CLIENT_ID:
       MEETING_CALENDAR_CLIENT_SECRET:
       MEETING_CALENDAR_WEBHOOK_SECRET:
+      TELEPHONY_PROVIDER:
+      TELEPHONY_ACCOUNT_ID:
+      TELEPHONY_API_KEY:
+      TELEPHONY_API_SECRET:
+      TELEPHONY_WEBHOOK_SECRET:
+      TELEPHONY_SPACE_IDS:
+      TELEPHONY_MAX_NUMBERS:
+      TELEPHONY_DAILY_CALLS:
+      TELEPHONY_MAX_CALL_MINUTES:
       PAID_SERVICES_PROVIDER:
       PAID_SERVICES_API_KEY:
       PAID_SERVICES_BASE_URL:
+      CREDENTIAL_PROXY_PROVIDER:
+      CREDENTIAL_PROXY_ALLOW_INSECURE_HTTP:
+      CREDENTIAL_PROXY_BASE_URL:
       AI_GATEWAY_API_KEY:
       ANTHROPIC_AUTH_TOKEN:
       ANTHROPIC_FEDERATION_RULE_ID:
@@ -839,6 +999,11 @@ services:
       GOOGLE_CLOUD_PROJECT:
       GCLOUD_PROJECT:
       GOOGLE_CLOUD_LOCATION:
+      GMAIL_OAUTH_CLIENT_ID:
+      GMAIL_OAUTH_CLIENT_SECRET:
+      GMAIL_PUBSUB_TOPIC:
+      GMAIL_PUBSUB_AUDIENCE:
+      GMAIL_PUBSUB_SERVICE_ACCOUNT:
       SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-docker}
       SANDBOX_SUPERVISOR_URL: http://supervisor:7091
       SANDBOX_SUPERVISOR_TOKEN: ${SANDBOX_SUPERVISOR_TOKEN:-}
@@ -846,9 +1011,11 @@ services:
       SANDBOX_HOST_TOKEN: ${SANDBOX_HOST_TOKEN:-}
       SANDBOX_COMMAND_TIMEOUT_MS:
       SANDBOX_IDLE_MS:
+      ROUTINE_SANDBOX_IDLE_MS:
       SANDBOX_MAX_COMPUTERS_PER_USER:
       COMPUTER_DEFAULT_MODE:
       COMPUTER_MAX_ACTIVE_MS:
+      COMPUTER_BACKGROUND_WORK_MAX_ACTIVE_MS:
       COMPUTER_MAX_ACTIVE_UNBILLED_MS:
       BROWSER_PROVIDER:
       NOVITA_API_KEY:
@@ -865,6 +1032,8 @@ services:
       BOXD_API_KEY:
       BOXD_ORG:
       INSTABOX_API_KEY:
+      INTEGRATIONS_CATALOG_URL:
+      DIGITALOCEAN_TOKEN:
       RAILWAY_API_TOKEN:
       RAILWAY_ENVIRONMENT_ID:
       RAILWAY_SANDBOX_REGION:
@@ -886,6 +1055,11 @@ services:
       INCUS_SANDBOX_CPU_LIMIT:
       INCUS_SANDBOX_MEMORY_LIMIT:
       INCUS_SANDBOX_PROCESS_LIMIT:
+      EXE_SANDBOX_KEY:
+      EXE_SANDBOX_TAG:
+      EXE_SANDBOX_COMPUTER_IMAGE:
+      EXE_SANDBOX_CPUS:
+      EXE_SANDBOX_MEMORY:
       CREATEOS_SANDBOX_API_KEY:
       CREATEOS_SANDBOX_BASE_URL:
       CREATEOS_SANDBOX_ROOTFS:
@@ -896,14 +1070,23 @@ services:
       PAYMENT_WALLET_CLIENT_ID: ${PAYMENT_WALLET_CLIENT_ID:-}
       CURSOR_API_KEY: ${CURSOR_API_KEY:-}
       WEB_PROVIDER:
+      WEB_SEARCH_API_KEY:
+      WEB_SEARCH_URL:
       KEENABLE_API_KEY:
       PARALLEL_API_KEY:
       COMPOSIO_API_KEY:
+      COMPOSIO_WEBHOOK_SECRET:
       PLUGIN_GITHUB_TOKEN:
       PIPEDREAM_CLIENT_ID:
       PIPEDREAM_CLIENT_SECRET:
       PIPEDREAM_PROJECT_ID:
       PIPEDREAM_ENVIRONMENT:
+      PIPEDREAM_WEBHOOK_SECRET:
+      GITHUB_APP_SLUG:
+      GITHUB_APP_CLIENT_ID:
+      GITHUB_APP_CLIENT_SECRET:
+      GITHUB_APP_WEBHOOK_SECRET:
+      DIGITALOCEAN_ACTION_GATEWAY_TOKEN:
       MCP_STDIO_ENABLED:
       MCP_STDIO_ALLOWED_COMMANDS:
       MCP_STDIO_INSTALL_TIMEOUT_MS:
@@ -914,6 +1097,7 @@ services:
       MCP_MAX_PAGES:
       MCP_PACKAGES_DIR:
       MCP_ALLOW_PRIVATE_ENDPOINT:
+      MCP_OAUTH_DEFAULT_CLIENTS:
       MESSAGING_OPEN_SIGNUP:
       SENDBLUE_API_KEY_ID:
       SENDBLUE_API_SECRET:
@@ -937,11 +1121,23 @@ services:
       TELEGRAM_BOT_TOKEN:
       TELEGRAM_WEBHOOK_SECRET_TOKEN:
       TELEGRAM_GROUPS:
+      TELEGRAM_BUSINESS_MODE:
       LARK_APP_ID:
       LARK_APP_SECRET:
       LARK_VERIFICATION_TOKEN:
       LARK_ENCRYPT_KEY:
       LARK_DOMAIN:
+      LINQ_API_KEY:
+      LINQ_SIGNING_SECRET:
+      LINQ_PHONE_NUMBER:
+      LINQ_API_URL:
+      LINQ_WHATSAPP_API_KEY:
+      LINQ_WHATSAPP_SIGNING_SECRET:
+      LINQ_WHATSAPP_PREVIOUS_SIGNING_SECRET:
+      LINQ_WHATSAPP_PHONE_NUMBER:
+      LINQ_WHATSAPP_ALLOWED_MARKETS:
+      LINQ_WHATSAPP_ALLOWED_RECIPIENTS:
+      LINQ_WHATSAPP_API_URL:
       PHOTON_PROJECT_ID:
       PHOTON_PROJECT_SECRET:
       PHOTON_WEBHOOK_SECRET:
@@ -979,6 +1175,11 @@ services:
   web:
     image: ${RAKAZO_IMAGE:-ghcr.io/macjediwizard/neuroholocron-legiara/app}:${RAKAZO_IMAGE_TAG:-latest}
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     working_dir: /app/apps/web
     command:
       - node_modules/.bin/vite
@@ -1029,6 +1230,11 @@ services:
     profiles:
       - tailscale-ingress
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     environment:
@@ -1051,6 +1257,11 @@ services:
     profiles:
       - tailscale
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     environment:

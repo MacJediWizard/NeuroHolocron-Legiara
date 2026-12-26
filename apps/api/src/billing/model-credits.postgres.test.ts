@@ -83,6 +83,14 @@ dbTests("model credit billing service", () => {
       byokFreeUntil: null,
     });
   });
+  it("offers no more than $100 before the organization has paid", async () => {
+    await expect(
+      service.purchaseCredits(actor, { amountCents: 20000, monthly: false }),
+    ).rejects.toMatchObject({ code: "CREDIT_AMOUNT_NOT_OFFERED" });
+    await expect(service.status(actor)).resolves.toMatchObject({
+      creditAmounts: [2000, 5000, 10000],
+    });
+  });
   it("does not grant credits for checkout creation, grants a paid monthly invoice once", async () => {
     await service.purchaseCredits(actor, { amountCents: 2000, monthly: true });
     await expect(service.status(actor)).resolves.toMatchObject({ funding: null, balanceUsd: 0 });
@@ -96,6 +104,7 @@ dbTests("model credit billing service", () => {
       monthlyAmountCents: 2000,
       state: "active",
       trialAvailable: false,
+      creditAmounts: [2000, 5000, 10000, 20000],
     });
   });
   it("adds one-time topups without adding a second subscription", async () => {
@@ -115,6 +124,13 @@ dbTests("model credit billing service", () => {
       balanceUsd: 70,
       monthlyAmountCents: 5000,
     });
+  });
+  it("refuses a change quoted before the monthly amount was upgraded", async () => {
+    await expect(service.setMonthlyCredits(actor, 10000, 2000)).rejects.toMatchObject({
+      kind: "CONFLICT",
+      message: "Your monthly credits changed. Check the current amount and try again.",
+    });
+    await expect(service.status(actor)).resolves.toMatchObject({ monthlyAmountCents: 5000 });
   });
   it("applies a lower monthly allocation at renewal without removing existing credits", async () => {
     await service.setMonthlyCredits(actor, 2000);
@@ -169,13 +185,12 @@ dbTests("model credit billing service", () => {
     });
     await expect(service.status(actor)).resolves.toMatchObject({ state: "canceled" });
   });
-  it("answers payment required when the card is not charged for an upgrade", async () => {
+  it("propagates payment required when the card is not charged for an upgrade", async () => {
     vi.spyOn(provider, "setMonthlyCredits").mockRejectedValueOnce(
       new BillingPaymentNotCompletedError(),
     );
-    await expect(service.setMonthlyCredits(actor, 5000)).rejects.toMatchObject({
-      code: "PAYMENT_REQUIRED",
-      status: 402,
-    });
+    await expect(service.setMonthlyCredits(actor, 5000)).rejects.toBeInstanceOf(
+      BillingPaymentNotCompletedError,
+    );
   });
 });

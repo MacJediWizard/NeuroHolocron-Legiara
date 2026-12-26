@@ -1,6 +1,7 @@
 import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { DESKTOP_SSO_RETURN_URL, EXACT_SIGN_IN_CALLBACK_URL } from "@rakazo/contracts";
 import type * as Db from "@rakazo/db";
-import { recordSecurityEvent } from "@rakazo/db";
+import { recordSecurityEvent, securityEventMetadata } from "@rakazo/db";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Auth, AuthEnv } from "./index.js";
@@ -12,17 +13,23 @@ const state = vi.hoisted(() => ({ db: {} as Record<string, Record<string, unknow
 vi.mock("better-auth/adapters/prisma", () => ({ prismaAdapter: () => memoryAdapter(state.db) }));
 vi.mock("@rakazo/db", async (original) => ({
   ...(await original<typeof Db>()),
-  bootstrapUserSpace: vi.fn(),
+  bootstrapSessionSpace: vi.fn(),
   recordSecurityEvent: vi.fn(),
 }));
 
 const issuer = "https://identity.example.test";
+const OTHER_ORIGIN = "https://other.example.test";
 const origin = "https://rakazo.example.test";
 const secret = "offline-test-secret-with-at-least-32-characters";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: "jwk" }), kid: "test-key", alg: "RS256", use: "sig" };
 let auth: Auth;
 let discoveryDown: boolean;
+let discoveryCalls: string[];
+/** Hides the default keys so a sign-in can only succeed through the configured document. */
+let scopedKeysOnly: boolean;
+/** Requests to the separate host, allowed only when explicitly configured. */
+let otherOriginCalls: number;
 let activeIssuer = issuer;
 let sequence: number;
 let cookies: string;
@@ -101,6 +108,12 @@ function setup(options: Partial<AuthEnv> = {}, hasMembership = true) {
       findUnique: vi.fn(
         async ({ where }: { where: { id: string } }) =>
           rows("user").find((row) => row.id === where.id) ?? null,
+      ),
+    },
+    verification: {
+      findFirst: vi.fn(
+        async ({ where }: { where: { identifier: string } }) =>
+          rows("verification").find((row) => row.identifier === where.identifier) ?? null,
       ),
     },
     scimUser: {
@@ -233,6 +246,14 @@ async function start(
 async function signIn(claims?: Record<string, unknown>) {
   return request(await start(claims));
 }
+/** What the last sign-in event stores, after the filter that drops content-like keys. */
+function storedSignInMetadata() {
+  const event = vi
+    .mocked(recordSecurityEvent)
+    .mock.calls.map(([input]) => input)
+    .findLast(({ type }) => type === "auth.sign_in");
+  return securityEventMetadata(event?.metadata);
+}
 const rows = (model: string) => state.db[model] ?? [];
 const hashedIdentifier = (identifier: string) =>
   createHash("sha256").update(identifier).digest("base64url");
@@ -254,6 +275,9 @@ beforeEach(() => {
     invitation: [],
   };
   discoveryDown = false;
+  discoveryCalls = [];
+  scopedKeysOnly = false;
+  otherOriginCalls = 0;
   activeIssuer = issuer;
   sequence = 0;
   cookies = "";
@@ -270,20 +294,30 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.origin !== activeIssuer) throw new Error("Unexpected offline request");
-      if (url.pathname.endsWith("openid-configuration"))
-        return discoveryDown
-          ? json({}, 503)
-          : json({
-              issuer: activeIssuer,
-              authorization_endpoint: `${activeIssuer}/authorize`,
-              token_endpoint: `${activeIssuer}/token`,
-              userinfo_endpoint: `${activeIssuer}/userinfo`,
-              jwks_uri: `${activeIssuer}/jwks`,
-              id_token_signing_alg_values_supported: ["RS256"],
-            });
+      if (url.origin === OTHER_ORIGIN) otherOriginCalls += 1;
+      else if (url.origin !== activeIssuer) throw new Error("Unexpected offline request");
+      if (url.pathname === "/redirect/.well-known/openid-configuration") {
+        const location = `${OTHER_ORIGIN}/openid-configuration`;
+        // Real fetch follows a redirect unless the caller asks to handle it.
+        if (init?.redirect !== "manual") return fetch(location, { ...init, redirect: undefined });
+        return new Response(null, { status: 302, headers: { location } });
+      }
+      if (url.pathname.endsWith("openid-configuration")) {
+        discoveryCalls.push(url.pathname);
+        if (discoveryDown) return json({}, 503);
+        const scoped = url.pathname.startsWith("/client/");
+        return json({
+          issuer: activeIssuer,
+          authorization_endpoint: `${activeIssuer}/authorize`,
+          token_endpoint: `${activeIssuer}/token`,
+          userinfo_endpoint: `${activeIssuer}/userinfo`,
+          jwks_uri: scoped ? `${activeIssuer}/client/jwks` : `${activeIssuer}/jwks`,
+          id_token_signing_alg_values_supported: ["RS256"],
+        });
+      }
+      if (url.pathname === "/client/jwks") return json({ keys: [jwk] });
       if (url.pathname === "/userinfo") return json(userInfoClaims);
-      if (url.pathname === "/jwks") return json({ keys: [jwk] });
+      if (url.pathname === "/jwks") return json({ keys: scopedKeysOnly ? [] : [jwk] });
       if (url.pathname === "/token") {
         const body = new URLSearchParams(String(init?.body));
         const code = body.get("code")!;
@@ -380,6 +414,43 @@ describe("oidcEmailVerified", () => {
 });
 
 describe("OIDC callbacks", () => {
+  it("verifies the ID token with keys from the configured discovery document", async () => {
+    const scoped = "/client/.well-known/openid-configuration";
+    setup({
+      oidc: {
+        issuer,
+        clientId: "test-client",
+        clientSecret: "test-client-secret",
+        name: "SSO",
+        scopes: ["openid", "email", "profile"],
+        allowSignupBypass: false,
+        discoveryUrl: `${OTHER_ORIGIN}${scoped}`,
+      },
+    });
+    // The default key set is empty, so only the configured document's keys can sign this in.
+    scopedKeysOnly = true;
+    expect((await request(await start())).headers.get("location")).toBe(`${origin}/app`);
+    expect(otherOriginCalls).toBeGreaterThan(0);
+    expect(discoveryCalls.every((path) => path === scoped)).toBe(true);
+  });
+  it("refuses a discovery document that redirects to another origin", async () => {
+    setup({
+      oidc: {
+        issuer,
+        clientId: "test-client",
+        clientSecret: "test-client-secret",
+        name: "SSO",
+        scopes: ["openid", "email", "profile"],
+        allowSignupBypass: false,
+        discoveryUrl: `${issuer}/redirect/.well-known/openid-configuration`,
+      },
+    });
+    expect(
+      (await request("/sign-in/social", { provider: "oidc", callbackURL: `${origin}/app` })).status,
+    ).toBe(503);
+    expect(auth.ssoAvailability()).toBe("unavailable");
+    expect(otherOriginCalls).toBe(0);
+  });
   it.each(["ios", "android"])(
     "keeps the originating %s platform through the browser callback",
     async (surface) => {
@@ -438,7 +509,8 @@ describe("OIDC callbacks", () => {
   it.each([true, false, undefined])(
     "preserves email_verified=%s through the real callback",
     async (verified) => {
-      setup();
+      const enrollMember = vi.fn();
+      setup({ enrollMember }, false);
       const response = await signIn({
         sub: "subject-1",
         email: "sso@example.test",
@@ -447,6 +519,13 @@ describe("OIDC callbacks", () => {
       expect(response.headers.get("location")).toBe(`${origin}/app`);
       expect(rows("user")).toHaveLength(1);
       expect(rows("user")[0]?.emailVerified).toBe(verified === true);
+      expect(enrollMember).toHaveBeenCalledTimes(verified === true ? 1 : 0);
+      if (verified)
+        expect(enrollMember).toHaveBeenCalledWith({
+          userId: rows("user")[0]?.id,
+          email: "sso@example.test",
+          source: "oidc",
+        });
       expect(rows("account")).toHaveLength(1);
     },
   );
@@ -800,6 +879,121 @@ describe("OIDC callbacks", () => {
     expect(session.status).toBe(200);
     expect(await session.json()).toMatchObject({ user: { email: "sso@example.test" } });
   });
+  describe("Exact alpha sign-in", () => {
+    const verifier = "exact-verifier-with-enough-entropy-for-the-test";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+
+    async function exactReturn() {
+      setup();
+      const callback = await start(
+        undefined,
+        false,
+        `${EXACT_SIGN_IN_CALLBACK_URL}?${new URLSearchParams({ attempt: "a1", challenge })}`,
+      );
+      const returned = new URL((await request(callback)).headers.get("location")!);
+      cookies = "";
+      return returned;
+    }
+    const exchange = (code: string | null, proof = verifier) =>
+      request("/exact-sign-in/exchange", { code, verifier: proof });
+
+    it("returns only an attempt and a code, which its verifier exchanges once", async () => {
+      const returned = await exactReturn();
+      expect(returned.protocol).toBe("rakazo-exact:");
+      expect([...returned.searchParams.keys()].sort()).toEqual(["attempt", "code"]);
+      expect(returned.searchParams.get("attempt")).toBe("a1");
+      const code = returned.searchParams.get("code");
+      const first = await exchange(code);
+      expect(first.status).toBe(200);
+      const { token } = (await first.json()) as { token: string };
+      const session = await request("/get-session", undefined, token);
+      expect(await session.json()).toMatchObject({ user: { email: "sso@example.test" } });
+      expect((await exchange(code)).status).toBe(400);
+    });
+    it("keeps fresh identity proof when Exact exchanges a Vault confirmation code", async () => {
+      setup();
+      await signIn();
+      const original = String(rows("session")[0]!.token);
+      cookies = "";
+      const callback = await start(
+        undefined,
+        false,
+        `rakazo-exact://vault-confirm?${new URLSearchParams({ attempt: "a1", challenge })}`,
+        true,
+        {},
+        { authorization: `Bearer ${signedBearer(original)}`, "x-skip-oauth-proxy": "true" },
+      );
+      const destination = new URL((await request(callback)).headers.get("location")!);
+      expect(destination.host).toBe("vault-confirm");
+      cookies = "";
+      const exchanged = await exchange(destination.searchParams.get("code"));
+      expect(exchanged.status).toBe(200);
+      const { token } = (await exchanged.json()) as { token: string };
+      expect(await (await request("/account-security", undefined, token)).json()).toMatchObject({
+        freshOidcAuth: true,
+      });
+    });
+
+    it("refuses a wrong verifier and spends the code", async () => {
+      const code = (await exactReturn()).searchParams.get("code");
+      expect((await exchange(code, "someone-elses-verifier")).status).toBe(400);
+      expect((await exchange(code)).status).toBe(400);
+    });
+    it("refuses an expired code", async () => {
+      const code = (await exactReturn()).searchParams.get("code");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 5 * 60_000 + 1);
+      expect((await exchange(code)).status).toBe(400);
+    });
+  });
+  describe("Desktop single sign-on return", () => {
+    const verifier = "desktop-verifier-with-enough-entropy-for-the-test";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+
+    async function desktopReturn() {
+      setup();
+      const callback = await start(
+        undefined,
+        false,
+        `${DESKTOP_SSO_RETURN_URL}?${new URLSearchParams({ nonce: "n1", returnTo: `${origin}/app`, challenge })}`,
+      );
+      const returned = new URL((await request(callback)).headers.get("location")!);
+      cookies = "";
+      return returned;
+    }
+
+    it("returns the attempt and a code in place of the session cookie, which the verifier exchanges", async () => {
+      const returned = await desktopReturn();
+      expect(returned.protocol).toBe("rakazo:");
+      expect(returned.host).toBe("sso");
+      expect([...returned.searchParams.keys()].sort()).toEqual(["code", "nonce", "returnTo"]);
+      expect(returned.searchParams.get("returnTo")).toBe(`${origin}/app`);
+      const exchanged = await request("/exact-sign-in/exchange", {
+        code: returned.searchParams.get("code"),
+        verifier,
+      });
+      expect(exchanged.status).toBe(200);
+      const { token, setCookies } = (await exchanged.json()) as {
+        token: string;
+        setCookies: string[];
+      };
+      // Every cookie the sign-in set, so the app remembers the account as the server meant it to.
+      expect(
+        setCookies.some((cookie) => /^(?:__Secure-)?better-auth\.session_token=/.test(cookie)),
+      ).toBe(true);
+      expect(setCookies.some((cookie) => cookie.includes("_account-"))).toBe(true);
+      const session = await request("/get-session", undefined, token);
+      expect(await session.json()).toMatchObject({ user: { email: "sso@example.test" } });
+    });
+    it("refuses a wrong verifier, so a return meant for the app signs nobody else in", async () => {
+      const code = (await desktopReturn()).searchParams.get("code");
+      const exchanged = await request("/exact-sign-in/exchange", {
+        code,
+        verifier: "someone-elses-verifier",
+      });
+      expect(exchanged.status).toBe(400);
+    });
+  });
   it.each([
     "https://attacker.example.test/authorize",
     `${issuer}/elsewhere`,
@@ -829,6 +1023,21 @@ describe("OIDC callbacks", () => {
     expect((await signIn()).headers.get("location")).toContain("error=EMAIL_NOT_ALLOWED");
     expect(rows("user")).toHaveLength(0);
     expect(rows("account")).toHaveLength(0);
+  });
+  it("rejects new disposable identities even with a verified provider email", async () => {
+    setup({ blockDisposableEmails: true });
+    const response = await signIn({
+      sub: "subject-1",
+      email: "signup@mailinator.com",
+      email_verified: true,
+    });
+    expect(response.headers.get("location")).toContain("error=EMAIL_NOT_ALLOWED");
+    expect(rows("user")).toHaveLength(0);
+  });
+  it("names the provider in the sign-in event", async () => {
+    setup();
+    await signIn();
+    expect(storedSignInMetadata()).toEqual({ via: "/callback/:id", providerId: "oidc" });
   });
   it("admits allowlisted verified identities", async () => {
     setup({ signupAllowlist: "sso@example.test" });
@@ -988,6 +1197,20 @@ describe("OIDC callbacks", () => {
       ).toBeGreaterThanOrEqual(400);
     }
     expect(rows("user")).toHaveLength(0);
+  });
+  it("starts Google sign-in without passwords or OIDC", async () => {
+    setup({
+      passwordAuth: false,
+      oidc: undefined,
+      social: {
+        providers: [{ id: "google", name: "Google", clientId: "client", clientSecret: "secret" }],
+      },
+    });
+    const response = await request("/sign-in/social", { provider: "google", callbackURL: origin });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      url: expect.stringMatching(/^https:\/\/accounts\.google\.com\//),
+    });
   });
   it("refuses password-off without an alternative", () => {
     expect(() => setup({ passwordAuth: false, oidc: undefined })).toThrow(/requires OIDC/);
@@ -2138,6 +2361,49 @@ describe.each(["google", "apple"] as const)("%s ordinary OAuth boundary", (provi
       `/callback/${callbackProvider}?code=offline-code&state=${url.searchParams.get("state")}`,
     );
   }
+  it("names the provider in the sign-in event", async () => {
+    await linked();
+    expect(storedSignInMetadata()).toEqual({ via: "/sign-up/email" });
+    await callback(await begin());
+    expect(storedSignInMetadata()).toEqual({ via: "/callback/:id", providerId });
+  });
+  it("signs a returning desktop user in through a separate browser", async () => {
+    await linked();
+    cookies = "";
+    const verifier = "desktop-verifier-with-enough-entropy-for-the-test";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const params = new URLSearchParams({ nonce: "n1", returnTo: `${origin}/app`, challenge });
+    const response = await request("/sign-in/social", {
+      provider: providerId,
+      callbackURL: `${DESKTOP_SSO_RETURN_URL}?${params}`,
+      disableRedirect: true,
+    });
+    const url = new URL(((await response.json()) as { url: string }).url);
+    const desktopCookies = cookies;
+    cookies = "";
+    const handoff = await request(
+      `/expo-authorization-proxy?${new URLSearchParams({ authorizationURL: url.href })}`,
+    );
+    expect(handoff.headers.get("location")).toBe(url.href);
+    const returned = new URL((await callback(url)).headers.get("location")!);
+    const exchange = () =>
+      request(
+        "/exact-sign-in/exchange",
+        { code: returned.searchParams.get("code"), verifier },
+        undefined,
+        { origin: null },
+      );
+    // Electron's main process has no Origin. Sending the desktop's state cookie triggers CSRF protection.
+    cookies = desktopCookies;
+    expect((await exchange()).status).toBe(403);
+    cookies = "";
+    const exchanged = await exchange();
+    expect(exchanged.status).toBe(200);
+    const { token } = (await exchanged.json()) as { token: string };
+    expect(await (await request("/get-session", undefined, token)).json()).toMatchObject({
+      user: { email: "owner@example.test" },
+    });
+  });
   it.each([undefined, 1])(
     "cached OAuth with auth_time %s never grants sensitive proof",
     async (authTime) => {
@@ -2199,6 +2465,31 @@ describe.each(["google", "apple"] as const)("%s ordinary OAuth boundary", (provi
     expect(rows("session")).toHaveLength(sessions);
     expect(await (await request("/get-session")).json()).toBeNull();
   });
+  it.each([true, false])(
+    "joins a local account on a provider-hosted mailbox only when it is verified (%s)",
+    async (localVerified) => {
+      await linked();
+      const hosted = providerId === "google" ? "owner@gmail.com" : "owner@icloud.com";
+      Object.assign(rows("user")[0]!, { email: hosted, emailVerified: localVerified });
+      rows("account")[0]!.providerId = "credential";
+      cookies = "";
+      const url = await begin();
+      const location = (await callback(url, "hosted-subject", { email: hosted })).headers.get(
+        "location",
+      );
+      expect(rows("user")).toHaveLength(1);
+      if (localVerified) {
+        expect(location).toBe(`${origin}/app`);
+        expect(rows("account").map((account) => account.providerId)).toEqual([
+          "credential",
+          providerId,
+        ]);
+      } else {
+        expect(location).toContain("error=account_not_linked");
+        expect(rows("account")).toHaveLength(1);
+      }
+    },
+  );
   it.each([6, 11])(
     "allows ordinary sign-in only within the OAuth window (%i minutes)",
     async (minutes) => {

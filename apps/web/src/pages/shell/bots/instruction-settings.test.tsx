@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
+import { i18n } from "@lingui/core";
 import type { Bot } from "@rakazo/contracts";
 import { deferred } from "@rakazo/core/test-async";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import type { ReactNode } from "react";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { createRoot } from "react-dom/client";
@@ -18,14 +18,6 @@ vi.mock("../../../lib/query/rpc", () => {
   const rpc = { bots: api };
   return { rpc, rpcForSpace: () => rpc, createSpaceRpc: () => rpc, selectedSpaceId: () => null };
 });
-const appLocale = vi.hoisted(() => ({ current: "en" }));
-vi.mock("@lingui/react/macro", () => ({
-  Trans: ({ children }: { children: ReactNode }) => children,
-  useLingui: () => ({
-    i18n: { locale: appLocale.current },
-    t: (parts: TemplateStringsArray) => parts.join(""),
-  }),
-}));
 
 import { useSpaceQueries } from "../../../lib/query/query";
 import { InstructionSettings } from "./instruction-settings";
@@ -55,7 +47,7 @@ let host: HTMLDivElement;
 let root: Root;
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  appLocale.current = "en";
+  i18n.loadAndActivate({ locale: "en", messages: {} });
   for (const call of Object.values(api)) call.mockReset();
   api.list.mockResolvedValue([bot]);
   api.get.mockResolvedValue(detail);
@@ -132,7 +124,7 @@ it("names the history dialog after its trigger", async () => {
 });
 
 it("dates the history in the app language, not the system one", async () => {
-  appLocale.current = "fr";
+  i18n.loadAndActivate({ locale: "fr", messages: {} });
   await act(async () =>
     root.render(
       <QueryClientProvider client={new QueryClient()}>
@@ -175,4 +167,36 @@ it("says why an edit was not saved, keeps it and offers the field again", async 
   expect(field().disabled).toBe(false);
   expect(field().value).toBe("Edited");
   expect(api.list).toHaveBeenCalledTimes(1);
+});
+
+it("uses the refreshed baseline when another edit already saved the draft", async () => {
+  const client = new QueryClient();
+  const show = (updatedAt: string) =>
+    act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <InstructionSettings key={bot.id} bot={{ ...bot, instructions: "", updatedAt }} />
+        </QueryClientProvider>,
+      );
+    });
+  api.get.mockResolvedValue({ ...detail, instructionHistory: [] });
+  await show("2026-10-01T00:00:00Z");
+  await vi.waitFor(() => expect(field().value).toBe("Current"));
+  await edit("B");
+  api.get.mockResolvedValue({ ...detail, instructions: "B" });
+  await show("2026-10-02T00:00:00Z");
+  await vi.waitFor(() =>
+    expect(host.querySelector('[aria-label="Instruction history"]')).not.toBeNull(),
+  );
+  await leave();
+  expect(api.update).not.toHaveBeenCalled();
+
+  api.update.mockResolvedValue({ ...detail, instructions: "C" });
+  await edit("C");
+  await leave();
+  expect(api.update).toHaveBeenCalledExactlyOnceWith({
+    botId: bot.id,
+    instructions: "C",
+    expectedInstructions: "B",
+  });
 });

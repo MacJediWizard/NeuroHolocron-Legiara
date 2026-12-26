@@ -1,9 +1,11 @@
 import { ORPCError, ValidationError } from "@orpc/server";
 import {
+  BillingPaymentNotCompletedError,
   ConnectorAuthUnavailableError,
   SandboxAllowanceUsedError,
   SandboxDamagedError,
   SandboxDiskTooLargeError,
+  SandboxProviderAccountError,
   SandboxRateLimitError,
   SandboxUnavailableError,
   SandboxUnresponsiveError,
@@ -43,7 +45,7 @@ export function requestHitDatabaseOutage(): boolean {
 /**
  * Hono's default prints the stack and answers 500. Requests already log their failure, and a
  * database outage answers 503 so clients try again, as does a client error its thrower already
- * logged as an outage.
+ * logged as an outage, and a client error carrying details written for the client to act on.
  */
 export function handleHttpError(error: Error, c: Context): Response {
   if (error instanceof HTTPException) return error.getResponse();
@@ -51,9 +53,12 @@ export function handleHttpError(error: Error, c: Context): Response {
     return c.text("Service Unavailable", 503, {
       "Retry-After": String(DATABASE_RETRY_AFTER_SECONDS),
     });
-  if (error instanceof ClientError && wasReportedError(error)) {
+  if (error instanceof ClientError && (wasReportedError(error) || error.details)) {
     markExpectedFailure();
-    return c.json({ error: error.message }, clientErrorStatus(error.kind));
+    return c.json(
+      { error: error.message, code: error.code, ...error.details },
+      clientErrorStatus(error.kind),
+    );
   }
   return c.text("Internal Server Error", 500);
 }
@@ -96,6 +101,10 @@ export function handleRpcError(
   if (error instanceof ConnectorAuthUnavailableError) {
     throw new ORPCError(error.code, { status: 400, message: error.message, cause: error });
   }
+  // A declined or unconfirmed card leaves the billing change uncharged: theirs to fix.
+  if (error instanceof BillingPaymentNotCompletedError) {
+    throw new ORPCError("PAYMENT_REQUIRED", { status: 402, message: error.message, cause: error });
+  }
   // The user's own voice account refused the request: theirs to fix.
   if (error instanceof VoiceAccountError) {
     getLogger().warn(`rpc ${path.join("/")} voice provider account rejected the request`, {
@@ -106,6 +115,11 @@ export function handleRpcError(
       message: error.message,
       cause: error,
     });
+  }
+  // The computer provider account the person connected refused to start it: theirs to fix.
+  if (error instanceof SandboxProviderAccountError && error.ownAccount) {
+    getLogger().warn(`rpc ${path.join("/")} own computer account refused the request`);
+    throw new ORPCError("CONFLICT", { message: error.message, cause: error });
   }
   // The computer provider did not start the computer in time, or could not be reached: an outage
   // on its side the user can retry, not a server failure.

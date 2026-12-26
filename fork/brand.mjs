@@ -5,6 +5,7 @@
 //   node fork/brand.mjs --release TAG exit 1 unless TAG is the version in brand.json
 //   node fork/brand.mjs --check DIR   exit 1 if a file under DIR (a build output) shows the upstream name
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,10 +94,10 @@ const FIXTURES = {
 // text; a patch that matches neither spelling means upstream changed the code, and fails the run.
 // No hosted server exists for this fork, so a first launch opens setup, without a Cloud choice.
 const PATCHES = {
-  // Both paths were redirects to upstream's payment pages; GENERATED serves this fork's page.
+  // These paths were redirects to upstream's payment pages; GENERATED serves this fork's pages.
   "apps/www/vercel.json": [
     [
-      /\{\n {6}"source": "\/supporter",[^}]*\},\n {4}\{\n {6}"source": "\/priority-support",[^}]*\},\n {4}\{\n {6}"source": "\/discord",/,
+      /\{\n {6}"source": "\/supporter",(?:[^}]*\},\n {4}\{\n {6}"source": "\/(?:priority-support|managed-hosting)",)+[^}]*\},\n {4}\{\n {6}"source": "\/discord",/,
       '{\n      "source": "/discord",',
     ],
   ],
@@ -107,32 +108,16 @@ const PATCHES = {
       'import { signInProviders } from "@rakazo/contracts";',
     ],
     [
-      'import {\n  Button,\n  Input,\n  InputOTP,\n  InputOTPGroup,\n  InputOTPSlot,\n  Label,\n  LogoAvatar,\n} from "@rakazo/ui-web";',
-      'import { Button, Input, InputOTP, InputOTPGroup, InputOTPSlot, Label } from "@rakazo/ui-web";',
+      'import { Button, Field, FieldGroup, FieldLabel, Input, Label, LogoAvatar } from "@rakazo/ui-web";',
+      'import { Button, Field, FieldGroup, FieldLabel, Input, Label } from "@rakazo/ui-web";',
     ],
     [
       '<LogoAvatar\n              size={74}\n              avatarValue={BOT_COLOR_LIST.find((color) => color.id === "orange")?.hex}\n              motion={false}\n            />',
-      `<video
-              src="/logo-animated.mp4"
-              autoPlay
-              muted
-              loop
-              playsInline
-              width={152}
-              height={152}
-              className="rounded-3xl motion-reduce:hidden"
-              data-rakazo-logo=""
-            />
-            <img
-              src="/icon-512.png"
-              alt=""
-              width={152}
-              height={152}
-              className="hidden rounded-3xl motion-reduce:block"
-            />
-            <p className="mt-3 text-sm text-muted-foreground">
-              <Trans>by ${brand.operatorName}</Trans>
-            </p>`,
+      "<BrandLogo />",
+    ],
+    [
+      'from "../../lib/query/user-error";\nimport { PasswordResetUnavailable }',
+      'from "../../lib/query/user-error";\nimport { BrandLogo } from "./BrandLogo";\nimport { PasswordResetUnavailable }',
     ],
   ],
   "apps/desktop/package.json": [
@@ -198,16 +183,23 @@ const PATCHES = {
 
 // Files upstream does not have, built from the templates in fork/www.
 const { supporter, prioritySupport } = brand.paymentLinks;
-const GENERATED = ["pages/[support].astro", "pages/[support].md.ts", "support-plans.ts"];
+// Files this fork adds to the tree, each from its source under fork/.
+const GENERATED = {
+  "apps/www/src/pages/[support].astro": "www/pages/[support].astro",
+  "apps/www/src/pages/[support].md.ts": "www/pages/[support].md.ts",
+  "apps/www/src/support-plans.ts": "www/support-plans.ts",
+  "apps/web/src/pages/auth/BrandLogo.tsx": "web/BrandLogo.tsx",
+};
 const generate = (file) =>
   Object.entries({
     __NAME__: NAME,
     __DOMAIN__: brand.domain,
     __SUPPORTER_URL__: supporter,
     __PRIORITY_SUPPORT_URL__: prioritySupport,
+    __OPERATOR__: brand.operatorName,
   }).reduce(
     (text, [token, value]) => text.replaceAll(token, () => value),
-    readFileSync(path.join(root, "fork/www", file), "utf8"),
+    readFileSync(path.join(root, "fork", file), "utf8"),
   );
 // Upstream's payment pages would collect this fork's subscriptions, so only these may appear.
 const PAYMENT_URL = /\bbuy\.stripe\.com\/[\w/-]*/g;
@@ -227,6 +219,21 @@ function patch(file, source) {
   }, source);
 }
 
+// Lingui's generated message ID: a hash of the text. A pinned ID must follow its renamed text, or
+// builds made before the catalog sync show the raw ID.
+const messageId = (message) =>
+  createHash("sha256").update(`${message}\u001F`).digest("base64url").slice(0, 6);
+const PINNED_MESSAGE = /\bid: "([\w-]{6})", message: "([^"\\]*)"/g;
+
+function renamePinnedIds(before, after) {
+  const original = new Map([...before.matchAll(PINNED_MESSAGE)].map(([, id, text]) => [id, text]));
+  return after.replace(PINNED_MESSAGE, (match, id, text) =>
+    original.get(id) !== text && messageId(original.get(id)) === id
+      ? `id: "${messageId(text)}", message: "${text}"`
+      : match,
+  );
+}
+
 function rebrand(file, source) {
   const rules = [...REWRITES, ...(FIXTURES[file] ?? [])];
   const text = source
@@ -234,7 +241,10 @@ function rebrand(file, source) {
     .map((line) =>
       SKIP_LINE.test(line)
         ? line
-        : rules.reduce((text, [pattern, value]) => text.replace(pattern, value), line),
+        : renamePinnedIds(
+            line,
+            rules.reduce((text, [pattern, value]) => text.replace(pattern, value), line),
+          ),
     )
     .join("\n");
   return patch(file, text);
@@ -275,8 +285,7 @@ if (missing.length > 0) {
   throw new Error(`Patched files no longer exist upstream: ${missing.join(", ")}`);
 }
 const stale = [];
-for (const source of GENERATED) {
-  const file = `apps/www/src/${source}`;
+for (const [file, source] of Object.entries(GENERATED)) {
   const absolute = path.join(root, file);
   const content = generate(source);
   if (existsSync(absolute) && readFileSync(absolute, "utf8") === content) continue;

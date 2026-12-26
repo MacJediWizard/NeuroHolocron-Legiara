@@ -4,7 +4,7 @@ Chat with your [Legiara](https://legiara.com) bots and delegate tasks from a ter
 
 ## Install
 
-Requires Node.js 24 or later.
+Requires Node.js 24.24.0 or newer in the 24.x line, or Node.js 26.15.1 or newer.
 
 ```sh
 npm install --global @rakazo/cli
@@ -12,11 +12,11 @@ npm install --global @rakazo/cli
 
 ## Connect to Legiara
 
-In Legiara, open **Settings → API keys** and create a key. Run `rakazo login`
-and enter your Legiara server URL and API key when prompted.
+In Legiara, open **Settings → API keys** and create a key. Enter the key
+when prompted. If you self-host, replace `https://app.legiara.com` with your Legiara base URL.
 
 ```sh
-rakazo login
+rakazo login --url https://app.legiara.com
 rakazo bots
 ```
 

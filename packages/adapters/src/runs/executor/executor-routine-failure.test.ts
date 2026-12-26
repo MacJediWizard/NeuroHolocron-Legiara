@@ -6,20 +6,17 @@ import {
   SandboxRateLimitError,
   TransientModelError,
 } from "@rakazo/adapter-kit";
+import { MODEL_REQUIRED_CONTEXT_ERROR, modelFallbackFailure } from "@rakazo/core";
 import type * as DbModule from "@rakazo/db";
 import { countUnreadInboxChats } from "@rakazo/db";
 import { createLogger, createTestSink, installLogger } from "@rakazo/logging";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type * as ComputerLifecycleModule from "../../computers/computer-lifecycle.js";
 import { createRunExecutor } from "./executor.js";
+import { executorDeps, fakeRuntime } from "./executor.test-support.js";
 
-vi.mock("../../computers/computer-lifecycle.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof ComputerLifecycleModule>()),
-  acquireComputerExecutionLease: async () => null,
-  waitForRunComputerLease: async () => null,
-  acquireDedicatedScreenLeaseFence: async () => null,
-  provisionComputer: async () => ({ id: "computer-1", kind: "desktop" }),
-}));
+vi.mock("../../computers/computer-lifecycle.js", async (importOriginal) =>
+  (await import("./executor.test-support.js")).fakeComputerLifecycle(importOriginal),
+);
 
 vi.mock("@rakazo/db", async (importOriginal) => ({
   ...(await importOriginal<typeof DbModule>()),
@@ -32,6 +29,7 @@ const MINUTE = 60_000;
 interface Scenario {
   error?: Error;
   trigger?: string;
+  continuationRunId?: string;
   retryOfRunId?: string | null;
   routineNotify?: boolean;
   notifyOnFinish?: boolean;
@@ -98,6 +96,7 @@ async function failRun(scenario: Scenario) {
     if (scenario.error) throw scenario.error;
     yield { type: "text" as const, text: "Reminder sent." };
   });
+  let routineDeleted = false;
   const prisma = {
     spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
     user: { findUnique: vi.fn(async () => null) },
@@ -123,6 +122,7 @@ async function failRun(scenario: Scenario) {
     },
     routine: {
       findUnique: vi.fn(async ({ select }: { select?: { crons?: boolean; name?: boolean } }) => {
+        if (routineDeleted) return null;
         if (scenario.lateLookupFails && select?.crons) throw new Error("lookup unavailable");
         if (scenario.routineGone && select?.name) return null;
         return {
@@ -145,7 +145,10 @@ async function failRun(scenario: Scenario) {
         };
       }),
       count: vi.fn(async () => 0),
-      deleteMany: vi.fn(async () => ({ count: 1 })),
+      deleteMany: vi.fn(async () => {
+        routineDeleted = true;
+        return { count: 1 };
+      }),
       updateMany: vi.fn(async () => ({ count: 1 })),
     },
     chatGroup: { findMany: vi.fn(async () => []) },
@@ -180,6 +183,7 @@ async function failRun(scenario: Scenario) {
         nextMessageSeq: 1,
       })),
     },
+    threadRead: { findMany: vi.fn(async () => []) },
     steeringMessage: {
       findMany: vi.fn(async () => []),
     },
@@ -199,6 +203,7 @@ async function failRun(scenario: Scenario) {
     connection: { findMany: vi.fn(async () => []) },
     userModelPreference: { findFirst: vi.fn(async () => null) },
     spaceSettingOverride: { findUnique: vi.fn(async () => null) },
+    aiDataDecline: { findMany: vi.fn(async () => []) },
     userModelRoleChoice: {
       findMany: vi.fn(async ({ where }: { where: { role: string } }) =>
         where.role !== "main"
@@ -243,6 +248,7 @@ async function failRun(scenario: Scenario) {
         defaultModelId: "deepseek/deepseek-v4-flash-0731",
       })),
     },
+    spacePolicy: { findUnique: async () => null },
     taughtSkill: { findMany: vi.fn(async () => []) },
     vaultCredential: { findMany: vi.fn(async () => []) },
     agentSkill: { findMany: vi.fn(async () => []) },
@@ -250,44 +256,44 @@ async function failRun(scenario: Scenario) {
     externalEffect: { findMany: vi.fn(async () => []) },
     artifact: { findMany: vi.fn(async () => []) },
     $queryRaw: vi.fn(async () => []),
-    space: { findUnique: vi.fn(async () => null) },
+    space: { findUnique: vi.fn(async () => null), findFirst: vi.fn(async () => null) },
     $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
   };
-  const finalizeRun = vi.fn(async () => ({ continuationRunId: null }));
+  const finalizeRun = vi.fn(async () => ({
+    continuationRunId: scenario.continuationRunId ?? null,
+  }));
   const enqueue = vi.fn(async (job: { name: string }) => {
     if (job.name === "routine.retry" && scenario.retryEnqueueFails) throw new Error("queue down");
   });
   const send = vi.fn(async (_message: NotificationMessage, _context: unknown) => undefined);
   const publishSpaceChange = vi.fn(async () => undefined);
-  const executor = createRunExecutor({
-    prisma,
-    deploymentModelKey: "fake-deployment-key",
-    secretStore: { load: vi.fn(async () => "fixture-personal-key"), put: vi.fn() },
-    runtime: { describe: () => ({ capabilities: { scripted: false } }), run: runtimeRun },
-    sandbox: {
-      describe: () => ({ capabilities: { graphical: false } }),
-      writeFile: vi.fn(async () => undefined),
-      async *exportWorkspace() {
-        yield* [];
+  const executor = createRunExecutor(
+    executorDeps({
+      prisma,
+      deploymentModelKey: "fake-deployment-key",
+      secretStore: { load: vi.fn(async () => "fixture-personal-key"), put: vi.fn() },
+      runtime: fakeRuntime(runtimeRun),
+      sandbox: {
+        describe: () => ({ capabilities: { graphical: false } }),
+        writeFile: vi.fn(async () => undefined),
+        async *exportWorkspace() {
+          yield* [];
+        },
       },
-    },
-    home: { commit: vi.fn(async () => "fixture-revision") },
-    memory: { read: async () => ({ documents: [] }) },
-    memoryProviders: { resolve: async () => null },
-    artifacts: { get: vi.fn() },
-    events: {
-      append: vi.fn(async () => undefined),
-      finalizeRun,
-      publishSpaceChange,
-      pauseRunForInput: vi.fn(async () => {
-        run.status = "waiting_input";
-        return { continuationRunId: null };
-      }),
-    },
-    jobs: { enqueue },
-    notifications: { send },
-    secrets: [],
-  } as unknown as Parameters<typeof createRunExecutor>[0]);
+      artifacts: { get: vi.fn() },
+      events: {
+        append: vi.fn(async () => undefined),
+        finalizeRun,
+        publishSpaceChange,
+        pauseRunForInput: vi.fn(async () => {
+          run.status = "waiting_input";
+          return { continuationRunId: null };
+        }),
+      },
+      jobs: { enqueue },
+      notifications: { send },
+    }),
+  );
 
   await executor.continueRun(run.id, "worker-1");
   if (scenario.setupFailsOnce) {
@@ -408,7 +414,7 @@ describe("a routine run's prompt", () => {
   it("tells the bot it is one scheduled run, before the routine's own words", async () => {
     const { runtimeRun } = await failRun({ error: new Error("Invalid API key") });
     expect(prompt(runtimeRun)).toMatch(
-      /^This is one scheduled run of your routine "Inbox sweep": do the work now, and do not schedule it again\.[^\n]*\n\nSweep the inbox/,
+      /^This is one scheduled run of your routine "Inbox sweep": do the work now without creating a duplicate standing routine\.[^\n]*\n\nSweep the inbox/,
     );
   });
 
@@ -418,7 +424,7 @@ describe("a routine run's prompt", () => {
       routineGone: true,
     });
     expect(prompt(runtimeRun)).toMatch(
-      /^This is one scheduled run of your routine: do the work now, and do not schedule it again\.[^\n]*\n\nSweep the inbox/,
+      /^This is one scheduled run of your routine: do the work now without creating a duplicate standing routine\.[^\n]*\n\nSweep the inbox/,
     );
   });
 
@@ -435,11 +441,14 @@ describe("a routine run's prompt", () => {
 
   it("ends a routine whose last run fails for good, once none of its runs is under way", async () => {
     const endsAt = new Date(NOW.getTime() + 60 * MINUTE);
-    const { prisma } = await failRun({
+    const { prisma, send } = await failRun({
       error: new Error("Invalid API key"),
       nextRunAt: null,
       endsAt,
+      routineNotify: false,
+      notifyOnFinish: true,
     });
+    expect(send).not.toHaveBeenCalled();
     expect(prisma.routine.deleteMany).toHaveBeenCalledWith({
       where: expect.objectContaining({
         active: true,
@@ -565,6 +574,20 @@ describe("retrying a routine run after a transient model failure", () => {
       },
     ]);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("waits for the provider reset unless the next occurrence covers it", async () => {
+    const error = new TransientModelError('429 {"headers":{"Retry-After":"1800"}}');
+    const { retries } = await failRun({ error });
+    expect(retries).toMatchObject([{ availableAt: new Date(NOW.getTime() + 30 * MINUTE) }]);
+    const covered = await failRun({ error, nextRunAt: new Date(NOW.getTime() + 50 * MINUTE) });
+    expect(covered.retries).toEqual([]);
+  });
+
+  it("keeps the routine retry when finalization queues a human follow-up", async () => {
+    const { retries } = await failRun({ error: overloaded(), continuationRunId: "follow-up" });
+
+    expect(retries).toEqual([expect.objectContaining({ payload: { runId: "run-1" } })]);
   });
 
   it.each([
@@ -727,6 +750,7 @@ function retryHarness(scenario: RetryScenario = {}) {
     thread: {
       findFirst: vi.fn(async () => (scenario.invalidDestination ? null : { id: "thread-1" })),
     },
+    threadRead: { findMany: vi.fn(async () => []) },
     task: {
       create: vi.fn(async () => ({ id: "task-2" })),
       deleteMany: vi.fn(async () => ({ count: 1 })),
@@ -745,6 +769,7 @@ function retryHarness(scenario: RetryScenario = {}) {
   const prisma = {
     spaceMember: { findUnique: vi.fn(async () => ({ id: "member-1" })) },
     user: { findUnique: vi.fn(async () => null) },
+    threadRead: { findMany: vi.fn(async () => []) },
     run: {
       findUnique: vi.fn(async () => failed),
       findFirst: vi.fn(async ({ select }: { select: { id?: boolean } }) =>
@@ -844,6 +869,7 @@ describe("running a routine retry", () => {
       expect(prisma.$transaction).not.toHaveBeenCalled();
       expect(send).toHaveBeenCalledExactlyOnceWith(
         {
+          alertPublishedAt: expect.any(Promise),
           kind: "failure",
           title: "Assistant failed",
           body: overloaded().message,
@@ -1186,9 +1212,31 @@ describe("reporting a failed run", () => {
     ["a provider outage that outlasted its retries", overloaded()],
     ["a rejected model key", new ModelAccountError('401: {"message":"Invalid API-key provided."}')],
     ["the computer provider's rate limit", new SandboxRateLimitError()],
+    [
+      "the user's own unpaid provider account",
+      new SandboxProviderAccountError({ ownAccount: true }),
+    ],
   ])("logs %s as a warning, not an error report", async (_label, error) => {
     expect(await failedRunLog(error)).toEqual([
       expect.objectContaining({ level: "warn", "run.failure": error.name, reason: error.message }),
+    ]);
+  });
+
+  it("logs the active backup’s classification on a server fault", async () => {
+    const backup = { provider: "openai-compatible", modelId: "local-model" };
+    const error = new Error(
+      modelFallbackFailure(MODEL_REQUIRED_CONTEXT_ERROR, [
+        { ...backup, reason: "502: Bad Gateway", status: "failed" },
+      ]),
+    );
+
+    expect(await failedRunLog(error, { switchToBackup: backup })).toEqual([
+      expect.objectContaining({
+        level: "error",
+        "run.failureStatus": 502,
+        "run.toolStarted": false,
+        "error.fingerprint": ["run.failed", backup.provider, "unclassified", "502"],
+      }),
     ]);
   });
 

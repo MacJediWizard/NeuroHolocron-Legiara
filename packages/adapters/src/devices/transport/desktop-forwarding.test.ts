@@ -1,3 +1,4 @@
+import { getLogger } from "@rakazo/logging";
 import { describe, expect, it, vi } from "vitest";
 import { DesktopDeviceForwarder } from "./desktop-forwarding.js";
 
@@ -72,5 +73,66 @@ describe("the existing desktop forwarding wire format", () => {
     }
     expect(cancel).toHaveBeenCalledOnce();
     expect(body.locked).toBe(false);
+  });
+
+  it("logs a rejected disconnect without exposing the credential or response body", async () => {
+    const warn = vi.spyOn(getLogger(), "warn");
+    const send = vi.fn<typeof fetch>().mockResolvedValue(new Response("details", { status: 502 }));
+    const client = new DesktopDeviceForwarder("fixture-secret", send);
+    try {
+      await client.disconnect(address, route.deviceId);
+      expect(warn).toHaveBeenCalledWith("user device disconnect forward failed", {
+        "device.id": route.deviceId,
+        reason: "http_error",
+        status: 502,
+        durationMs: expect.any(Number),
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("logs device, connection, method, reason, and duration when request forwarding fails", async () => {
+    const warn = vi.spyOn(getLogger(), "warn");
+    const cause = Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" });
+    const networkError = new TypeError("fetch failed", { cause });
+    const send = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(networkError)
+      .mockResolvedValueOnce(new Response("upstream error", { status: 502 }));
+    const client = new DesktopDeviceForwarder("fixture-secret", send);
+    try {
+      const consume = async () => {
+        for await (const _ of client.frames(
+          address,
+          route,
+          request,
+          new AbortController().signal,
+        )) {
+          // no frames expected
+        }
+      };
+      await expect(consume()).rejects.toThrow("Legiara could not reach your computer");
+      expect(warn).toHaveBeenNthCalledWith(1, "user device request forward failed", {
+        "device.id": route.deviceId,
+        "connection.id": route.connectionId,
+        method: request.method,
+        reason: "connect_timeout",
+        durationMs: expect.any(Number),
+        error: networkError,
+      });
+
+      await expect(consume()).rejects.toThrow("Legiara could not reach your computer");
+      expect(warn).toHaveBeenNthCalledWith(2, "user device request forward failed", {
+        "device.id": route.deviceId,
+        "connection.id": route.connectionId,
+        method: request.method,
+        reason: "http_error",
+        status: 502,
+        durationMs: expect.any(Number),
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

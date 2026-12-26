@@ -38,7 +38,7 @@ RAKAZO_EXTRA_AUTH_ORIGINS=   # extra origins allowed to sign in and call the API
 SIGNUPS_ENABLED=true
 SIGNUP_ALLOWLIST=you@example.com,@company.com
 SCIM_BEARER_TOKEN=        # lets your identity provider add and remove accounts; see self-host-accounts.md
-SANDBOX_PROVIDER=docker   # none, docker, e2b, novita, daytona, createos, boat, boxd, instabox, wuying, incus, local-vm, kubernetes, railway; desktop runs commands on this host; keep fake only for pnpm test. Each provider's own keys are in .env.example.
+SANDBOX_PROVIDER=docker   # none, docker, e2b, novita, daytona, createos, boat, boxd, instabox, digitalocean, wuying, incus, local-vm, kubernetes, railway; desktop runs commands on this host; keep fake only for pnpm test. Each provider's own keys are in .env.example.
 AGENT_RUNTIME=pi          # Keep scripted only for pnpm test.
 WAKEUP_DRIVER=graphile
 SANDBOX_IDLE_MS=600000    # pause or stop after 10 minutes idle; 0 disables idle sleep
@@ -78,13 +78,13 @@ RAKAZO_EXTRA_AUTH_ORIGINS=https://rakazo.your-tailnet.ts.net,http://192.168.1.20
 
 ## สวิตช์ฟีเจอร์
 
-| ตัวแปร                     | ค่าเริ่มต้น           | ผล                                                                                                                 |
-| ------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `TICKET_BOARD_ENABLED`    | `false`           | เปิด ticket board ให้ทุกบัญชี ถ้าไม่ตั้ง แต่ละคนเปิดเองใน **ตั้งค่า (Settings) → Labs** ตั้งบน API และ worker                      |
-| `USER_DEVICES_ENABLED`    | เปิด               | `false` ห้ามแอป desktop ที่ sign-in อยู่ให้ bot รันคำสั่งบนเครื่องของผู้ใช้เอง ตั้งบน API และ worker                               |
-| `PI_SESSION_RECORDING`    | ปิด                | `true` บันทึก agent session เป็น JSONL ใต้ `DATA_DIR/pi-sessions` ไฟล์ไม่ได้เข้ารหัส อย่าใช้บนการติดตั้งที่ใช้ร่วมกันหรือ multi-tenant |
+| ตัวแปร                     | ค่าเริ่มต้น          | ผล                                                                                                                 |
+| ------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TICKET_BOARD_ENABLED`    | `false`          | เปิด ticket board ให้ทุกบัญชี ถ้าไม่ตั้ง แต่ละคนเปิดเองใน **ตั้งค่า (Settings) → Labs** ตั้งบน API และ worker                      |
+| `USER_DEVICES_ENABLED`    | เปิด              | `false` ห้ามแอป desktop ที่ sign-in อยู่ให้ bot รันคำสั่งบนเครื่องของผู้ใช้เอง ตั้งบน API และ worker                               |
+| `PI_SESSION_RECORDING`    | ปิด               | `true` บันทึก agent session เป็น JSONL ใต้ `DATA_DIR/pi-sessions` ไฟล์ไม่ได้เข้ารหัส อย่าใช้บนการติดตั้งที่ใช้ร่วมกันหรือ multi-tenant |
 | `PRIVACY_POLICY_URL`      | นโยบายของ Legiara | นโยบายความเป็นส่วนตัวที่ลิงก์จากประกาศการแชร์ข้อมูลกับ AI ตั้งบน API                                                            |
-| `AUTH_RATE_LIMIT_ENABLED` | เปิดใน production  | จำกัดอัตราการ sign-in และ route ที่เกี่ยวกับ credential อื่น `true` เปิดให้การติดตั้งที่รันโดยไม่มี `NODE_ENV=production` ตั้งบน API    |
+| `AUTH_RATE_LIMIT_ENABLED` | เปิดใน production | จำกัดอัตราการ sign-in และ route ที่เกี่ยวกับ credential อื่น `true` เปิดให้การติดตั้งที่รันโดยไม่มี `NODE_ENV=production` ตั้งบน API    |
 
 ## การเก็บประวัติแชท
 
@@ -115,7 +115,7 @@ Legiara ใช้ login ของ Postgres สองตัว:
 
 ## การเชื่อมต่อฐานข้อมูล
 
-API มี pool การเชื่อมต่อ Postgres 4 ตัว และ worker มี 8 ตัว `DB_POOL_MAX` ตั้งทั้งสองเป็นค่าเดียวกัน จึงควรกำหนดตาม worker: Graphile Worker ต้องการอย่างน้อย 6 และ worker ยังถือการเชื่อมต่อแบบ listen อีกสามตัวกับการเชื่อมต่อสำหรับ leadership อีกหนึ่งตัว
+API และ worker ต่างมี pool การเชื่อมต่อ Postgres 8 ตัวเป็นค่าเริ่มต้น `DB_POOL_MAX` ตั้งทั้งสองเป็นค่าเดียวกัน จึงควรกำหนดตาม worker: Graphile Worker ต้องการอย่างน้อย 6 และ worker ยังถือการเชื่อมต่อแบบ listen อีกสามตัวกับการเชื่อมต่อสำหรับ leadership อีกหนึ่งตัว
 
 `REALTIME_DATABASE_URL` ส่งการเชื่อมต่อ `LISTEN` ที่อยู่ได้นานและใช้ส่งการอัปเดตแบบสด ไปที่อยู่อื่นที่ไม่ใช่ `DATABASE_URL` เช่นการเชื่อมต่อตรงเมื่อ `DATABASE_URL` ผ่าน transaction pooler ค่าเริ่มต้นคือ `DATABASE_URL`
 

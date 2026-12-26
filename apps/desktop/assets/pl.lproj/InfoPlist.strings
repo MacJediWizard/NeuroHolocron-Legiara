@@ -1,2 +1,10 @@
 "NSMicrophoneUsageDescription" = "Legiara używa mikrofonu do dyktowania i rozmów głosowych z Twoimi botami.";
 "NSSpeechRecognitionUsageDescription" = "Legiara zamienia mowę na tekst podczas dyktowania i rozmów głosowych z Twoimi botami.";
+"NSCalendarsFullAccessUsageDescription" = "Pozwól Legiara odczytywać i dodawać wydarzenia w wybranych przez Ciebie kalendarzach dla Twoich botów.";
+"NSCalendarsUsageDescription" = "Pozwól Legiara odczytywać i dodawać wydarzenia w wybranych przez Ciebie kalendarzach dla Twoich botów.";
+"NSRemindersFullAccessUsageDescription" = "Pozwól Legiara odczytywać, dodawać i oznaczać jako ukończone przypomnienia na wybranych przez Ciebie listach dla Twoich botów.";
+"NSRemindersUsageDescription" = "Pozwól Legiara odczytywać, dodawać i oznaczać jako ukończone przypomnienia na wybranych przez Ciebie listach dla Twoich botów.";
+"NSContactsUsageDescription" = "Pozwól Legiara wyszukiwać osoby w Twoich kontaktach dla Twoich botów.";
+"NSAppleEventsUsageDescription" = "Pozwól Legiara korzystać z aplikacji na Twoim Macu dla Twoich botów, gdy potwierdzisz każdą prośbę.";
+"NSLocationUsageDescription" = "Pozwól Legiara udostępniać Twoją lokalizację Twoim botom, gdy to zatwierdzisz.";
+"NSLocationWhenInUseUsageDescription" = "Pozwól Legiara udostępniać Twoją lokalizację Twoim botom, gdy to zatwierdzisz.";

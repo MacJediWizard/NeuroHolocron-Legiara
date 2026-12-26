@@ -7,8 +7,10 @@ import {
   managedLocalOpenUrl,
   maySendDesktopStackToken,
   normalizeServerUrl,
+  openCheckout,
   PROBE_RESPONSE_LIMIT_BYTES,
   parseSetupInput,
+  parseStoredServers,
   parseStoredSetup,
   probeFailureMessage,
   RAKAZO_CLOUD_URL,
@@ -17,6 +19,7 @@ import {
   safeExternalUrl,
   serializeSetup,
   serverHeadersFor,
+  serversAfterSwitch,
   servesBundledRenderer,
   sessionPartitionForServerUrl,
 } from "./setup-config.js";
@@ -309,9 +312,27 @@ describe("remote-content isolation", () => {
     expect(sessionPartitionForServerUrl("data:text/html,fixture")).toBeNull();
   });
 
-  it("opens only web URLs outside Electron", () => {
+  it("rejects non-web checkout links and reports OS launch failures", async () => {
+    const launched: string[] = [];
+    const launch = async (url: string) => {
+      launched.push(url);
+      throw new Error("No browser");
+    };
+    expect(await openCheckout("file:///local", launch)).toBe(false);
+    expect(await openCheckout("sms:+15550001111", launch)).toBe(false);
+    expect(await openCheckout("https://checkout.example/session", launch)).toBe(false);
+    expect(launched).toEqual(["https://checkout.example/session"]);
+    expect(await openCheckout("https://checkout.example/session", async () => {})).toBe(true);
+  });
+
+  it("opens only web URLs and strict E.164 SMS drafts outside Electron", () => {
     expect(safeExternalUrl("https://example.com/docs")).toBe("https://example.com/docs");
     expect(safeExternalUrl("http://192.168.1.20:3100/docs")).toBe("http://192.168.1.20:3100/docs");
+    expect(safeExternalUrl("sms:+15550001111?&body=ABCD-2345")).toBe(
+      "sms:+15550001111?&body=ABCD-2345",
+    );
+    expect(safeExternalUrl("sms:+15550001111?&body=bad;arg")).toBeNull();
+    expect(safeExternalUrl("sms://evil.example.com")).toBeNull();
     expect(safeExternalUrl("mailto:person@example.com")).toBeNull();
     expect(safeExternalUrl("file:///etc/passwd")).toBeNull();
   });
@@ -380,5 +401,33 @@ describe("probe failures", () => {
     ["something else entirely", "Could not reach that address."],
   ])("explains %s", (message, expected) => {
     expect(probeFailureMessage(new Error(message))).toBe(expected);
+  });
+});
+
+describe("saved servers", () => {
+  const cloud = { mode: "existing" as const, serverUrl: RAKAZO_CLOUD_URL };
+  const team = {
+    mode: "existing" as const,
+    serverUrl: "https://rakazo.example.com",
+    headers: { "CF-Access-Client-Id": "id" },
+  };
+  const local = { mode: "new" as const, serverUrl: "http://127.0.0.1:45173" };
+
+  it("reads a file saved before the list existed as having no other servers", () => {
+    const raw = serializeSetup(team);
+    expect(parseStoredSetup(raw)).toEqual(team);
+    expect(parseStoredServers(raw)).toEqual([]);
+  });
+
+  it("keeps the server left first, with its headers, and never lists the current one", () => {
+    const servers = serversAfterSwitch(team, [cloud], cloud);
+    expect(servers).toEqual([team]);
+    const raw = serializeSetup(cloud, servers);
+    expect(parseStoredSetup(raw)).toEqual(cloud);
+    expect(parseStoredServers(raw)).toEqual([team]);
+  });
+
+  it("never lists this computer, which setup has to start", () => {
+    expect(serversAfterSwitch(local, [team], cloud)).toEqual([team]);
   });
 });

@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 
-import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,17 +8,6 @@ const rpcMock = vi.hoisted(() => ({
   skills: { updateDraft: vi.fn(), save: vi.fn(), testRun: vi.fn() },
 }));
 vi.mock("../../lib/query/rpc", () => ({ rpc: rpcMock }));
-vi.mock("@lingui/react/macro", () => {
-  const t = (parts: TemplateStringsArray, ...values: unknown[]) =>
-    String.raw({ raw: parts }, ...values);
-  const Plural = ({ value, one, other }: { value: number; one: string; other: string }) =>
-    (value === 1 ? one : other).replace("#", String(value));
-  return {
-    useLingui: () => ({ t }),
-    Trans: ({ children }: { children: ReactNode }) => children,
-    Plural,
-  };
-});
 
 import { SkillDraftCard } from "./SkillDraftCard";
 
@@ -57,17 +45,21 @@ async function render(draft = block) {
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  await act(async () => {
-    root.render(
-      <SkillDraftCard
-        block={draft}
-        onRefresh={vi.fn().mockResolvedValue(undefined)}
-        onAddRoutine={vi.fn()}
-      />,
-    );
-  });
+  async function refresh(next: typeof block) {
+    await act(async () => {
+      root.render(
+        <SkillDraftCard
+          block={next}
+          onRefresh={vi.fn().mockResolvedValue(undefined)}
+          onAddRoutine={vi.fn()}
+        />,
+      );
+    });
+  }
+  await refresh(draft);
   return {
     container,
+    refresh,
     async cleanup() {
       await act(async () => root.unmount());
       container.remove();
@@ -98,6 +90,14 @@ async function type(field: HTMLTextAreaElement | HTMLInputElement, value: string
     field.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+
+it("loads refreshed fields when a clean draft keeps its status", async () => {
+  const view = await render();
+  await view.refresh({ ...block, name: "New title" });
+  await click(buttonNamed(view.container, "Edit"));
+  expect(view.container.querySelector("input")?.value).toBe("New title");
+  await view.cleanup();
+});
 
 it("summarizes the skill with its first five steps and no form", async () => {
   const view = await render();
@@ -141,6 +141,20 @@ it("opens every field for editing behind Edit", async () => {
     "Check with me before",
     "If something goes wrong",
   ]);
+  await view.cleanup();
+});
+
+it("keeps the last written name when the editor is cleared before a refresh", async () => {
+  rpcMock.skills.updateDraft.mockResolvedValue({ name: "New title", status: "draft" });
+  rpcMock.skills.save.mockResolvedValue({ name: "New title", status: "saved" });
+  const view = await render();
+  await click(buttonNamed(view.container, "Edit"));
+  const input = view.container.querySelector("input")!;
+  await type(input, "New title");
+  await click(buttonNamed(view.container, "Save skill"));
+  await type(input, " ");
+  await click(buttonNamed(view.container, "Done"));
+  expect(view.container.textContent).toMatch(/^New title/);
   await view.cleanup();
 });
 
@@ -193,6 +207,17 @@ it("announces a failed save as an alert", async () => {
   await vi.waitFor(() =>
     expect(alertNode(view.container)?.textContent).toBe("Skill name is already taken"),
   );
+  await view.cleanup();
+});
+
+it("recognizes a skill saved elsewhere when trying an edit", async () => {
+  rpcMock.skills.updateDraft.mockResolvedValue({ ...block, name: "New title", status: "saved" });
+  rpcMock.skills.testRun.mockResolvedValue({ runId: "run-1" });
+  const view = await render();
+  await click(buttonNamed(view.container, "Edit"));
+  await type(view.container.querySelector("input")!, "New title");
+  await click(buttonNamed(view.container, "Try it"));
+  expect(buttonNamed(view.container, "Saved").disabled).toBe(false);
   await view.cleanup();
 });
 

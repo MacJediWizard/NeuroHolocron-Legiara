@@ -7,4 +7,8 @@ export type ExperimentCatalog = Readonly<Record<string, readonly [string, ...str
  * `experiments.variant(key, subjectId)`, and pass `experiments.tags(...)` when capturing the events
  * the test should be judged on. A deployment runs it by listing the key in `EXPERIMENTS`.
  */
-export const EXPERIMENTS = {} as const satisfies ExperimentCatalog;
+export const EXPERIMENTS = {
+  "onboarding-walkthrough": ["classic", "walkthrough"],
+  "first-routine-offer": ["control", "offer"],
+  "paywall-layout": ["picker", "cards"],
+} as const satisfies ExperimentCatalog;

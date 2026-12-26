@@ -1,4 +1,4 @@
-import { ACTIVE_RUN_STATUSES, BACKGROUND_HELPER_TRIGGER } from "@rakazo/core";
+import { BACKGROUND_HELPER_TRIGGER, runStatusSources } from "@rakazo/core";
 import type { Prisma } from "../database/client.js";
 import { clearEndedRunState } from "./run-secrets.js";
 
@@ -20,7 +20,7 @@ export async function cancelRunsInTransaction<
   const cancelledIds = new Set(
     (
       await tx.run.updateManyAndReturn({
-        where: { id: { in: runs.map((run) => run.id) }, status: { in: [...ACTIVE_RUN_STATUSES] } },
+        where: { id: { in: runs.map((run) => run.id) }, status: runStatusSources("cancelled") },
         data: {
           status: "cancelled",
           completedAt: cancelledAt,
@@ -51,4 +51,25 @@ export function conversationRunsWhere(threadId: string): Prisma.RunWhereInput {
   return {
     OR: [{ threadId }, { trigger: BACKGROUND_HELPER_TRIGGER, sourceMessage: { threadId } }],
   };
+}
+
+/** Clearing messages also deletes the side chats anchored to them and cancels their helpers. */
+export async function runsForChatClear(
+  tx: Prisma.TransactionClient,
+  input: { threadId: string; spaceId: string },
+) {
+  const sideChats = await tx.thread.findMany({
+    where: { sideChatOfMessage: { threadId: input.threadId } },
+    select: { id: true },
+  });
+  const threadIds = [input.threadId, ...sideChats.map(({ id }) => id)];
+  const activeRuns = await tx.run.findMany({
+    where: {
+      spaceId: input.spaceId,
+      OR: threadIds.flatMap((id) => conversationRunsWhere(id).OR ?? []),
+      status: { in: ["queued", "leased", "running", "waiting_input", "waiting_takeover"] },
+    },
+    select: { id: true, taskId: true, userId: true, spaceId: true },
+  });
+  return { threadIds, activeRuns };
 }
