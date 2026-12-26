@@ -207,8 +207,9 @@ export const PRIVATE_CHAT_HIDDEN_TOOLS: ReadonlySet<string> = new Set([
 /**
  * Built-in tools a run started by someone other than the bot's owner (a shared channel or team
  * chat) may use. Everything else—the bot's computer, private pages, bot profile and settings,
- * secrets, personal apps, memory, routines, skills, billing, and fleet—stays hidden by default
- * so new built-ins cannot leak into shared channels.
+ * secrets, personal apps, memory, routines, skills, billing, fleet, and stop_subagent (which lists
+ * helpers on the shared thread)—stays hidden by default so new built-ins cannot leak into shared
+ * channels. Delegated helpers inherit this same allowlist through loadRunOrigin.
  */
 export const NON_OWNER_CHAT_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "web_search",
@@ -217,6 +218,7 @@ export const NON_OWNER_CHAT_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "read_history",
   "show_products",
   "message_user",
+  "run_subagent",
   BROADCAST_TEAM_CHAT_REPLY,
   GET_TEAM_CHAT_MESSAGE_LINK,
   DELETE_TEAM_CHAT_MESSAGE,
@@ -319,7 +321,9 @@ export function selectBuiltinToolsForRun(options: {
     options.trigger !== BACKGROUND_HELPER_TRIGGER &&
     !isBackgroundRunTrigger(options.trigger);
   const builtins = builtinAgentTools.map((tool) => {
-    if (options.peerIntent === "request" || options.peerIntent === "question") {
+    if (options.trigger === "bot_message") {
+      // Keep delegated tool surfaces identical across peer intents (request/question/result/status)
+      // so switching intents on the same thread does not invalidate prompt caches.
       if (tool.name === "message_bot" && options.onlyRequester) return { ...tool, deferred: true };
       if (tool.name === "message_user") return messageUserFromDelegatedTurn;
     }
@@ -356,6 +360,7 @@ export function selectBuiltinToolsForRun(options: {
   ).filter(
     (tool) =>
       !disabled.has(tool.name) &&
+      (tool.name !== "browser_run" || !disabled.has("shell")) &&
       (options.computerAvailable !== false || !COMPUTER_TOOL_NAMES.has(tool.name)) &&
       ((ownerStartedRun && options.devSandboxesAvailable === true) ||
         tool.name !== DEV_SANDBOX_TOOL) &&
@@ -481,8 +486,10 @@ export function unavailableBuiltinToolReasons(
     if (offeredNames.has(name)) continue;
     if (options.trigger === "created" && !CREATED_RUN_TOOL_NAMES.has(name)) {
       reasons[name] = createdRunToolUnavailableReason(name);
-    } else if (disabled.has(name)) {
-      reasons[name] = disabledBuiltinToolUnavailableReason(name);
+    } else if (disabled.has(name) || (name === "browser_run" && disabled.has("shell"))) {
+      reasons[name] = disabledBuiltinToolUnavailableReason(
+        name === "browser_run" && !disabled.has(name) ? "shell" : name,
+      );
     } else if (options.computerAvailable === false && COMPUTER_TOOL_NAMES.has(name)) {
       reasons[name] = computerUnavailableToolReason(name);
     } else if (name === DEV_SANDBOX_TOOL && options.sandboxProviderWithoutConnection) {

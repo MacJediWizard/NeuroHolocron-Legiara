@@ -43,14 +43,14 @@ stop the page loading. See
 
 ## What you provide
 
-| You provide   | It must                                                                                                                                    | Read more                                                                               |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| You provide   | It must                                                                                                                                     | Read more                                                                               |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | PostgreSQL    | be version 16 or newer, accept direct connections (no transaction-mode pooler such as PgBouncer) and hold a database of its own for Legiara | [database](#database), [connections](./self-host-configuration.md#database-connections) |
-| File storage  | be an S3-compatible bucket or an Azure Blob container, set from the first start, so `DATA_DIR` is only scratch space                       | [bot homes in object storage](./self-host-storage.md#bot-homes-in-object-storage)       |
-| Secrets       | reach each process as environment variables, from whatever store you use                                                                   | [secrets](#secrets)                                                                     |
-| Bot computers | come from a provider that needs no Docker socket on your hosts, such as E2B                                                                | [computer providers](./self-host-sandbox-providers.md)                                  |
-| A model key   | be set for the api and worker                                                                                                              | [models](./self-host-models.md)                                                         |
-| HTTPS edge    | end TLS and forward to web as described above                                                                                              | [production deployment](./self-host-production.md)                                      |
+| File storage  | be an S3-compatible bucket or an Azure Blob container, set from the first start, so `DATA_DIR` is only scratch space                        | [bot homes in object storage](./self-host-storage.md#bot-homes-in-object-storage)       |
+| Secrets       | reach each process as environment variables, from whatever store you use                                                                    | [secrets](#secrets)                                                                     |
+| Bot computers | come from a provider that needs no Docker socket on your hosts, such as E2B                                                                 | [computer providers](./self-host-sandbox-providers.md)                                  |
+| A model key   | be set for the api and worker                                                                                                               | [models](./self-host-models.md)                                                         |
+| HTTPS edge    | end TLS and forward to web as described above                                                                                               | [production deployment](./self-host-production.md)                                      |
 
 Every process needs to reach PostgreSQL. The api and worker also need the file storage and, for
 computers, the provider's address.

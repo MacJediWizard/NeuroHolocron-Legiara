@@ -10,17 +10,17 @@ The spoken conversation uses the user's own voice connection, which must support
 
 Set the same telephony configuration on the API and worker.
 
-| Setting                      | Value                                                                  |
-| ---------------------------- | ---------------------------------------------------------------------- |
-| `TELEPHONY_PROVIDER`         | Use `twilio` for Twilio. Leave empty to turn phone calls off.          |
-| `TELEPHONY_ACCOUNT_ID`       | Twilio Account SID (`AC...`).                                          |
-| `TELEPHONY_API_KEY`          | Twilio API Key SID (`SK...`).                                          |
-| `TELEPHONY_API_SECRET`       | That API key's secret.                                                 |
+| Setting                      | Value                                                                   |
+| ---------------------------- | ----------------------------------------------------------------------- |
+| `TELEPHONY_PROVIDER`         | Use `twilio` for Twilio. Leave empty to turn phone calls off.           |
+| `TELEPHONY_ACCOUNT_ID`       | Twilio Account SID (`AC...`).                                           |
+| `TELEPHONY_API_KEY`          | Twilio API Key SID (`SK...`).                                           |
+| `TELEPHONY_API_SECRET`       | That API key's secret.                                                  |
 | `TELEPHONY_WEBHOOK_SECRET`   | The account's Auth Token. Legiara uses it to check Twilio's signatures. |
-| `TELEPHONY_SPACE_IDS`        | Use `*` for every Space or list Space IDs. Leave empty for no access.  |
-| `TELEPHONY_MAX_NUMBERS`      | Most numbers the deployment may own at once. Defaults to `50`.         |
-| `TELEPHONY_DAILY_CALLS`      | Calls each user may place in any 24 hours. Defaults to `10`.           |
-| `TELEPHONY_MAX_CALL_MINUTES` | Longest a call may last. Defaults to `60`.                             |
+| `TELEPHONY_SPACE_IDS`        | Use `*` for every Space or list Space IDs. Leave empty for no access.   |
+| `TELEPHONY_MAX_NUMBERS`      | Most numbers the deployment may own at once. Defaults to `50`.          |
+| `TELEPHONY_DAILY_CALLS`      | Calls each user may place in any 24 hours. Defaults to `10`.            |
+| `TELEPHONY_MAX_CALL_MINUTES` | Longest a call may last. Defaults to `60`.                              |
 
 Separate Space IDs with commas. App-wide access includes Spaces created after deployment.
 

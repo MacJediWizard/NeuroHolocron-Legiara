@@ -149,8 +149,8 @@ WHERE "connectorId" = 'pipedream' AND "status" = 'connected' AND "providerRef" =
 `.github/workflows/publish-server-image.yml` 将镜像发布到 `ghcr.io/<owner>/<repo>/…`，由 `${{ github.repository }}` 推导，
 因此 fork 的 CI 会写入 fork 自己的命名空间。本仓库为：
 
-| 镜像                              | 内容                                                |
-| --------------------------------- | --------------------------------------------------- |
+| 镜像                                                   | 内容                                                |
+| ------------------------------------------------------ | --------------------------------------------------- |
 | `ghcr.io/macjediwizard/neuroholocron-legiara/app`      | api、worker、web 与沙箱监督进程，同一镜像、不同命令 |
 | `ghcr.io/macjediwizard/neuroholocron-legiara/computer` | 用作各机器人计算机的 Linux 桌面                     |
 | `ghcr.io/macjediwizard/neuroholocron-legiara/updater`  | 更新器 sidecar，并包含 Docker CLI                   |

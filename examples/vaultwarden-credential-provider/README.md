@@ -155,7 +155,7 @@ node gateway.ts serve --replay ./replay.json
 | `--config <path>`       | `./config.json`  | Account and per-bot policy file (rules re-read per request)                  |
 | `--pairing <path>`      | `./pairing.json` | Paired `ecp1` key file (`0600`)                                              |
 | `--replay <path>`       | _(in-memory)_    | Persists the highest accepted timestamp across restarts                      |
-| `--host <addr>`         | `127.0.0.1`      | Listen address (use Docker bridge IP if Legiara runs in Docker on Linux)      |
+| `--host <addr>`         | `127.0.0.1`      | Listen address (use Docker bridge IP if Legiara runs in Docker on Linux)     |
 | `--port <num>`          | `8787`           | Listen port                                                                  |
 | `--bw <path>`           | `bw`             | Path to the Bitwarden CLI binary                                             |
 | `--sync-interval <sec>` | `300`            | Minimum seconds between `bw sync` calls per account (`0` disables auto-sync) |

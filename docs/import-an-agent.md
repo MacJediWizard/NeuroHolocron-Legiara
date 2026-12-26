@@ -108,16 +108,16 @@ Before anything is created, you name the bot and see what the import found, one 
 item. Everything is ticked to start with; open a row to read its items and untick what you do
 not want:
 
-| Item                                         | Becomes                                                                  |
-| -------------------------------------------- | ------------------------------------------------------------------------ |
-| Instructions (`SOUL.md`, `AGENTS.md`, …)     | The new bot's instructions                                               |
-| Memory (`MEMORY.md`, `USER.md`, daily notes) | The bot's memory, or memory shared by all your bots                      |
-| Skills                                       | Skills in the library all your bots share                                |
-| Model                                        | The bot's model, when you have that provider connected or import its key |
-| MCP servers                                  | MCP servers the bot asks before using                                    |
+| Item                                          | Becomes                                                                  |
+| --------------------------------------------- | ------------------------------------------------------------------------ |
+| Instructions (`SOUL.md`, `AGENTS.md`, …)      | The new bot's instructions                                               |
+| Memory (`MEMORY.md`, `USER.md`, daily notes)  | The bot's memory, or memory shared by all your bots                      |
+| Skills                                        | Skills in the library all your bots share                                |
+| Model                                         | The bot's model, when you have that provider connected or import its key |
+| MCP servers                                   | MCP servers the bot asks before using                                    |
 | Scheduled jobs, Grok Bot and Legiara routines | Routines, paused until you turn them on                                  |
-| Workspace files (Grok Bot)                   | Files in the new bot's own workspace, only when you tick them            |
-| API keys                                     | Model connections, only when you tick **Include API keys**               |
+| Workspace files (Grok Bot)                    | Files in the new bot's own workspace, only when you tick them            |
+| API keys                                      | Model connections, only when you tick **Include API keys**               |
 
 Routines arrive paused, and the bot asks before it uses an MCP server. A skill that carries
 code or files, untouched defaults the old agent wrote, and text that looks like it contains a key
