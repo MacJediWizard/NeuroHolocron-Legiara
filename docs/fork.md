@@ -61,6 +61,14 @@ since the last one. Conflicts never need resolving: upstream's version always wi
 brand is applied again. If a fork change is ever needed in an upstream file, send it upstream
 instead (pull requests go from MacJediWizard/rakazo).
 
+The Fork upstream sync workflow runs this every day and runs `pnpm checks` on the result, so the
+fork never drifts far without notice. With a `FORK_SYNC_TOKEN` repository secret (a
+fine-grained token for this repository with Contents, Pull requests and Workflows write) a
+passing sync is pushed to `fork/upstream-sync` as a pull request for review; GitHub's own token
+cannot push upstream's workflow changes or start CI on the pull request. Without the secret, or
+when the merge or checks fail, it reports in an issue that closes once main contains upstream.
+It never merges: review the upstream changelog, new migrations and settings first.
+
 ## Teams
 
 Use upstream's primitives: an organization per group that must stay separate (members,
