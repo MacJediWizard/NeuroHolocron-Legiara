@@ -35,6 +35,7 @@ import { clearComposerDrafts } from "../../lib/composer/composer-draft";
 import { desktopBridge, windowChromeKind } from "../../lib/platform/desktop";
 import { clearSpaceSelection } from "../../lib/query/rpc";
 import { authErrorText, credentialIssueText } from "../../lib/query/user-error";
+import { BrandLogo } from "./BrandLogo";
 import { PasswordResetUnavailable } from "./PasswordResetUnavailable";
 
 const fieldClass = "mt-2";
@@ -932,27 +933,7 @@ export function AuthFrame({
         >
           {leading ? <div className="mb-4 self-start">{leading}</div> : null}
           <div className={surface ? "flex w-full flex-col items-center" : "contents"}>
-            <video
-              src="/logo-animated.mp4"
-              autoPlay
-              muted
-              loop
-              playsInline
-              width={152}
-              height={152}
-              className="rounded-3xl motion-reduce:hidden"
-              data-rakazo-logo=""
-            />
-            <img
-              src="/icon-512.png"
-              alt=""
-              width={152}
-              height={152}
-              className="hidden rounded-3xl motion-reduce:block"
-            />
-            <p className="mt-3 text-sm text-muted-foreground">
-              <Trans>by MacJediWizard</Trans>
-            </p>
+            <BrandLogo />
             <h1
               aria-live="polite"
               className={

@@ -73,7 +73,7 @@ export function importSkipMessage(
 ): ImportNeedMessage {
   switch (entry.reason) {
     case "runtime":
-      return /* i18n */ { id: "90AAFu", message: "Not used by Legiara" };
+      return /* i18n */ { id: "U69N89", message: "Not used by Legiara" };
     case "invalid_skill":
       return /* i18n */ { id: "QEZEZN", message: "Not a valid skill" };
     case "builtin":
@@ -81,7 +81,7 @@ export function importSkipMessage(
     case "unsupported":
       return entry.blockedByOrganization
         ? /* i18n */ { id: "JNsT-o", message: "Blocked by your organization" }
-        : /* i18n */ { id: "kR-emp", message: "Not supported in Legiara" };
+        : /* i18n */ { id: "p0t0ef", message: "Not supported in Legiara" };
     case "connected":
       return /* i18n */ { id: "R6lLw5", message: "Already connected" };
     case "invalid_file":
