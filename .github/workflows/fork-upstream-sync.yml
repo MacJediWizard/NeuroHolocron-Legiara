@@ -37,7 +37,7 @@ jobs:
         id: compare
         run: |
           git remote add upstream https://github.com/elie222/rakazo.git
-          git fetch --quiet upstream main
+          git fetch --quiet --no-tags upstream main
           behind=$(git rev-list --count HEAD..upstream/main)
           echo "behind=$behind" >> "$GITHUB_OUTPUT"
           echo "upstream=$(git rev-parse --short upstream/main)" >> "$GITHUB_OUTPUT"
