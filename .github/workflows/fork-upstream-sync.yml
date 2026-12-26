@@ -1,0 +1,116 @@
+name: Fork upstream sync
+
+# Each day, merges upstream Rakazo with fork/sync.sh and runs the brand and convention checks on
+# the result. With a FORK_SYNC_TOKEN secret (a fine-grained token with contents, pull requests
+# and workflows write) it pushes a passing merge to the fork/upstream-sync branch and opens a
+# pull request for review; otherwise it reports in an issue. It never merges anything.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: fork-upstream-sync
+  cancel-in-progress: false
+
+env:
+  BRANCH: fork/upstream-sync
+  ISSUE_TITLE: Upstream Rakazo has changes this fork has not merged
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      HAS_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare with upstream
+        id: compare
+        run: |
+          git remote add upstream https://github.com/elie222/rakazo.git
+          git fetch --quiet --no-tags upstream main
+          behind=$(git rev-list --count HEAD..upstream/main)
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          echo "upstream=$(git rev-parse --short upstream/main)" >> "$GITHUB_OUTPUT"
+          echo "Upstream is $behind commits ahead of main." >> "$GITHUB_STEP_SUMMARY"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        if: steps.compare.outputs.behind != '0'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        if: steps.compare.outputs.behind != '0'
+        with:
+          node-version: 24
+      - name: Merge upstream with the fork layer
+        id: merge
+        if: steps.compare.outputs.behind != '0'
+        env:
+          UPSTREAM: ${{ steps.compare.outputs.upstream }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          fork/sync.sh
+          git commit --quiet -m "Sync upstream $UPSTREAM"
+      - name: Fork checks
+        id: checks
+        if: steps.compare.outputs.behind != '0'
+        run: pnpm checks
+      - name: Open or update the sync pull request
+        id: pr
+        if: steps.compare.outputs.behind != '0' && env.HAS_SYNC_TOKEN == 'true'
+        env:
+          SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+          BEHIND: ${{ steps.compare.outputs.behind }}
+          UPSTREAM: ${{ steps.compare.outputs.upstream }}
+        run: |
+          git push --force --quiet "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+          title="Sync with upstream Rakazo $UPSTREAM"
+          body=$(printf '## What\n\nMerges %s upstream Rakazo commits (up to %s) with fork/sync.sh: upstream'"'"'s tree plus the fork'"'"'s brand layer.\n\n## Tested\n\nThe scheduled sync passed the brand check and pnpm checks. Read the upstream changelog, new migrations and new settings before merging.\n' "$BEHIND" "$UPSTREAM")
+          if [ "$(gh pr view "$BRANCH" --json state --jq .state 2>/dev/null)" = OPEN ]; then
+            gh pr edit "$BRANCH" --title "$title" --body "$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$title" --body "$body"
+          fi
+          echo "url=$(gh pr view "$BRANCH" --json url --jq .url)" >> "$GITHUB_OUTPUT"
+      - name: Report in an issue
+        if: always() && steps.compare.outputs.behind != '0' && steps.pr.outputs.url == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEHIND: ${{ steps.compare.outputs.behind }}
+          UPSTREAM: ${{ steps.compare.outputs.upstream }}
+          MERGE: ${{ steps.merge.outcome }}
+          CHECKS: ${{ steps.checks.outcome }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$MERGE" != success ]; then
+            result="The merge failed, most often because upstream changed code that a patch in fork/brand.mjs edits. Run fork/sync.sh locally and update the patch."
+          elif [ "$CHECKS" != success ]; then
+            result="The merge applied but pnpm checks failed on it. Fix the fork layer before syncing."
+          elif [ "$HAS_SYNC_TOKEN" = true ]; then
+            result="The merge and checks passed, but opening the pull request failed. See the run."
+          else
+            result="The merge and checks passed. Run fork/sync.sh locally and open a pull request, or add a FORK_SYNC_TOKEN secret so this workflow opens it."
+          fi
+          body=$(printf 'Upstream is %s commits ahead (at %s).\n\n%s\n\nRun: %s\n' "$BEHIND" "$UPSTREAM" "$result" "$RUN")
+          number=$(gh issue list --state open --search "\"$ISSUE_TITLE\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body "$body"
+          fi
+      - name: Close the report once in sync
+        if: steps.compare.outputs.behind == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for number in $(gh issue list --state open --search "\"$ISSUE_TITLE\" in:title" --json number --jq '.[].number'); do
+            gh issue close "$number" --comment "Main contains upstream again."
+          done

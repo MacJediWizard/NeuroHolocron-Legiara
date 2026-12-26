@@ -11,7 +11,8 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "Commit or stash local changes first." >&2
   exit 1
 fi
-git fetch --quiet upstream
+# Upstream's release tags reuse this fork's version numbers, so they are never fetched.
+git fetch --quiet --no-tags upstream
 if git merge-base --is-ancestor "$ref" HEAD; then
   echo "Already contains $ref."
   exit 0
