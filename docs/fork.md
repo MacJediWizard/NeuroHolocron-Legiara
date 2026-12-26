@@ -25,8 +25,8 @@ brand and the few patches in `fork/brand.mjs` applied; nothing else is changed b
 The brand rewrite leaves upstream's name in changelogs, LICENSE and NOTICE (credit), database
 migrations (checksummed), lockfiles, lines marked `brand:keep`, and workflow lines that test
 `github.repository`, so steps reserved for upstream's own repository stay off here. Internal ids
-(`@rakazo/*`, `RAKAZO_*`, storage keys, database names, native module ids, `X-Rakazo-*`
-headers) are not brand text. The source repo is written lowercase, as upstream's is, because
+(`@rakazo/*`, `RAKAZO_*`, storage keys, database names, native module ids, `X-Rakazo-*` and
+`Sec-Rakazo-*` headers) are not brand text. The source repo is written lowercase, as upstream's is, because
 image names and repo checks depend on it.
 
 When a sync's tests fail on the name, the fix goes in `fork/brand.mjs`: a rule when upstream copy

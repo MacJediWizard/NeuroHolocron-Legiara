@@ -46,9 +46,10 @@ const REWRITES = [
   [UPSTREAM_REPO, `${OWNER}$1/${REPO}`],
   // A heuristic that checks a prompt names the repository.
   [/\/rakazo\|elie222\/i/g, `/${REPO}|${OWNER}/i`],
-  // Asset names such as Rakazo.icon and header names such as X-Rakazo-Space-Id are identifiers,
-  // not copy. An escaped newline directly before the name has no word boundary.
-  [/(?:(?<=\\n)|(?<![Xx]-)\b)Rakazo\b(?!\.icon)/g, NAME],
+  // Asset names such as Rakazo.icon and header names such as X-Rakazo-Space-Id or
+  // Sec-Rakazo-Native-Device are identifiers, not copy. An escaped newline or a regex \b directly
+  // before the name has no word boundary.
+  [/(?:(?<=\\[nb])|(?<![Xx]-|Sec-)\b)Rakazo\b(?!\.icon)/g, NAME],
   [/\bcom\.rakazo\.app\b/g, brand.mobileAppId],
   [/\bdev\.rakazo\.desktop\b/g, brand.desktopAppId],
   [/\belie@rakazo\.com\b/g, `hello@${brand.domain}`],
