@@ -70,6 +70,9 @@ describe("repoIdentity", () => {
     expect(repoIdentity("https://github.com/macjediwizard/neuroholocron-legiara.git")).toBe(
       identity,
     );
+    expect(repoIdentity("https://github.com/macjediwizard/neuroholocron-legiara.GIT")).toBe(
+      identity,
+    );
     expect(repoIdentity("git@github.com:macjediwizard/neuroholocron-legiara.git")).toBe(identity);
     expect(repoIdentity("ssh://git@github.com/macjediwizard/neuroholocron-legiara")).toBe(identity);
     expect(repoIdentity("not a url")).toBeNull();

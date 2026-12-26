@@ -54,7 +54,7 @@ Desktop stacks start lazily when a bot uses graphical tools. There is no configu
 - execution: commands inside the machine;
 - files: list/read/write plus complete workspace import/export.
 
-On supported graphical computers the model gets `browser_navigate`, `browser_snapshot`, and `browser_act` for page text and element refs. The default `computer` browser provider drives the visible Chromium tab through the sandbox's optional `pageBrowser` contract. Docker implements that contract through the same managed-screen and lease checks as desktop controls; update the computer image to install the helper. Boat implements it on the bot's own screen: its saved base snapshot carries agent-browser, and each boot writes the helper from the API's own copy, so a computer always runs the helper its API was released with. instabox computers install agent-browser and the helper the same way each time they start. Other providers keep their existing desktop tools until they implement the contract. No hosted browser service or API key is required.
+On supported graphical computers the model gets `browser_navigate`, `browser_snapshot`, and `browser_act` for page text and element refs. The default `computer` browser provider drives the visible Chromium tab through the sandbox's optional `pageBrowser` contract. Docker implements that contract through the same managed-screen and lease checks as desktop controls; update the computer image to install the helper. Boat implements it on the bot's own screen: its saved base snapshot carries agent-browser, and each boot writes the helper from the API's own copy, so a computer always runs the helper its API was released with. E2B and instabox computers install agent-browser and the helper the same way each time they start. Other providers keep their existing desktop tools until they implement the contract. No hosted browser service or API key is required.
 
 The computer container is the security boundary. Team bots share the OS user, workspace, browser profiles, and shell/X11 access; screen leases coordinate tool calls, not mutually untrusted processes inside that computer. CDP binds only to the container's loopback interface and is not published as a host port. Use separate computers when workloads require isolation.
 
@@ -62,7 +62,7 @@ The helper drives that Chromium through [agent-browser](https://github.com/verce
 
 Fake computers and explicit `BROWSER_PROVIDER=fake|emulator` use an in-process session for tests. These sessions are not the live logged-in browser. Browser mutations share the existing teaching guard and workspace checkpoint flow. `computer_observe`, batched `computer_act`, `open_path`, `launch_app`, `shell`, and file tools remain available according to the computer and model capabilities. Identical consecutive desktop frames keep their metadata but omit duplicate image bytes from model context. The tool result says the previous screenshot remains valid. After repeated identical visual actions leave the frame unchanged, computer_act refuses another copy of that action and points the agent at page text tools.
 
-Human input and agent input may coexist on distinct Team screens. “Take control” grants the user an exclusive control lease on that bot’s screen so the embedded viewer accepts input. For a Team bot, takeover is refused with HTTP 409 (“Stop the bot first”) while that bot holds a live computer execution lease or an active run, unless the run is `waiting_takeover` (the bot asked for protected input). Stop the bot first, then take control; after release, the agent may continue. When the user only needs to see something on the computer screen, such as a QR code, the bot takes a screenshot and uses `attach_file` to send it into the chat. `request_takeover` remains available when the user must provide protected input or human judgment, or operate the screen. On providers that do not bill while running, a waiting takeover keeps the computer awake for 30 minutes after the request so the login, 2FA, or CAPTCHA page is still open when the user arrives; after that the computer suspends while the run keeps waiting. Billed providers follow the normal idle timer, which the request restarts.
+Human input and agent input may coexist on distinct Team screens. “Take control” grants the user an exclusive control lease on that bot’s screen so the embedded viewer accepts input. For a Team bot, takeover is refused with HTTP 409 (“Stop the bot first”) while that bot holds a live computer execution lease or an active run, unless the run is `waiting_takeover` (the bot asked for protected input). Stop the bot first, then take control; after release, the agent may continue. A run in a Legiara chat can call `attach_file` with `screenshot: true` to share a fresh frame of its own graphical display. The image uses the ordinary attachment flow, with existing approval, access, and size rules. The capture includes the screen as it appears at the time. `request_takeover` remains available when the user must provide protected input or human judgment, or operate the screen. On providers that do not bill while running, a waiting takeover keeps the computer awake for 30 minutes after the request so the login, 2FA, or CAPTCHA page is still open when the user arrives; after that the computer suspends while the run keeps waiting. Billed providers follow the normal idle timer, which the request restarts.
 
 ## Terminal and files
 
@@ -108,9 +108,17 @@ The E2B adapter uses `@e2b/desktop` and the Novita adapter uses `novita-sandbox`
 
 The Daytona adapter uses `@daytona/sdk` for lifecycle, commands, and files. It creates sandboxes from `DAYTONA_SNAPSHOT` when set, with Daytona's auto-stop and auto-delete turned off, so Legiara's idle timer decides when a computer stops and a leaked sandbox bills until it is removed. Waking a sandbox Daytona has archived copies its disk back first, so start allows up to 10 minutes. Bot commands run through Daytona's process API and return their output when they finish rather than streaming it. The shared Linux runtime installs the desktop if the snapshot lacks it, which makes the first start slower, and serves each bot's screen through a signed Daytona preview URL that expires after an hour and is revoked on stop.
 
+## DigitalOcean backend
+
+The DigitalOcean adapter calls the Harness Runtime REST API directly; there is no SDK. Each computer is a sandbox on DigitalOcean's stock Ubuntu image, created from one environment config per size, with DigitalOcean's idle pause off so Legiara's idle timer decides when it pauses. Commands and file transfers stream over the sandbox's command endpoint and run for at most 15 minutes. DigitalOcean gives a sandbox's ports no public address, so each screen capability seals a `wss:` port tunnel and its token, and the web server's screen proxy carries the screen through that tunnel instead of dialing the computer.
+
 ## Boat backend
 
 The Boat adapter uses Boat's official TypeScript SDK for lifecycle, command, and file operations. It creates and resumes sandboxes with `noEnv: true`, as required when a third party supplies the API key, and keeps a two-hour TTL refreshed while the computer is active. The shared runtime creates each bot's display and noVNC transports, exposed through protected Boat port hosting. Legiara's encrypted screen capability proxy binds the view/control policy and keeps the provider credentials out of browser-visible URLs. Observations and actions target the assigned bot display.
+
+Boat's auto-stop deadline is independent of Legiara's idle timer. Reusing a running computer for work renews the two-hour deadline when 30 minutes or less remain. Long runs send a heartbeat every ten minutes while their execution lease renews. A status read alone never renews the deadline. Compare `sandbox.deadline` events by sandbox ID with `sandbox.wait`, `computer.sleep_held` and `computer.wake_preference` events to investigate unexpected stops. A failed renewal leaves the computer eligible to retry on its next use.
+
+Normal stops request an exact disk snapshot. A cold resume can lose running processes even when all their files survive. For a service the user wants restarted, enable a systemd unit that runs as the guest user. A timed hold can keep a one-off command running without installing a service.
 
 Boat stop archives the machine and resume reconnects the same opaque sandbox id. Each bot’s Chrome profile lives under the portable workspace and is included in checkpoint/export. Boat states the API cannot recover from (deleted, cancelled, snapshot data expired, or an `error` that recover cannot fix) are reported as gone, so the computer is replaced and restored from its last checkpoint.
 
@@ -136,6 +144,8 @@ The [agent verification guide](agent-verification.md) also describes a determini
 contacts-export replay through real Pi, with either a stateful fake computer or
 real Docker Chromium. It requires no inference and complements the vision
 acceptance test below.
+
+To replay auto-stop offline, run `pnpm exec vitest run packages/adapters/src/providers/computer/boat/boat-sandbox.test.ts packages/adapters/src/computers/computer-lifecycle.test.ts packages/adapters/src/computers/computer-idle.test.ts`. The fake Boat API observes the test clock on access. Advance it with `vi.setSystemTime` to cross renewal, archive and cold resume boundaries without waiting in real time.
 
 Offline tests cover tool-result images, action parsing, provider conformance (including the page-browser adapter and computer_act fallback), workspace checkpoint/restore, provider SDK translation, lifecycle integration, and the real Boat adapter against an in-memory Boat API. They never call a model or live sandbox.
 
@@ -182,3 +192,24 @@ replaces it. Any other computer left mid-save, mid-teardown or mid-boot becomes 
 error. Recover is then available. Progress reports
 actual lifecycle stages rather than estimated percentages; workspace files and
 browser profiles are portable, while system packages outside the workspace are not.
+
+### Recovery statechart
+
+User-visible states and recovery transitions enforced by `packages/adapters/src/computers/computer-recovery.ts`:
+
+```mermaid
+stateDiagram-v2
+  [*] --> booting: Start or wake
+  booting --> running: Provision + restore succeed
+  booting --> error: Provision fails (safe rollback)
+  booting --> quarantined: Damaged or unsafe stop
+  running --> suspended: Idle suspend / provider pause
+  running --> stopped: Explicit stop
+  running --> running: Reconnect fails (workspace intact)
+  running --> quarantined: Damaged reconnect or unsafe stop
+  suspended --> booting: Wake
+  stopped --> booting: Start
+  error --> booting: Recover / Update / Reset
+  quarantined --> booting: Recover / Update / Reset
+  quarantined --> quarantined: Replacement fails before stop
+```

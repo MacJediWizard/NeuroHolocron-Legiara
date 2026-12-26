@@ -186,16 +186,17 @@ describe.skipIf(!databaseUrl)("bot access with an API key, through the composed 
     });
     expect(registration.status).toBe(201);
     const { client_id: clientId } = (await registration.json()) as { client_id: string };
-    async function authorize() {
+    async function authorize({ omitResource = false } = {}) {
       const verifier = "v".repeat(43);
       const request = new URL(endpoints.authorization_endpoint);
+      const resourceParameter: Record<string, string> = omitResource ? {} : { resource };
       request.search = new URLSearchParams({
         client_id: clientId,
         redirect_uri: redirectUri,
         response_type: "code",
         code_challenge: createHash("sha256").update(verifier).digest("base64url"),
         code_challenge_method: "S256",
-        resource,
+        ...resourceParameter,
         scope: "mcp:use offline_access",
         state: "test-state",
       }).toString();
@@ -221,7 +222,7 @@ describe.skipIf(!databaseUrl)("bot access with an API key, through the composed 
           redirect_uri: redirectUri,
           code: code!,
           code_verifier: verifier,
-          resource,
+          ...resourceParameter,
         }),
       });
       expect(exchange.status).toBe(200);
@@ -254,6 +255,25 @@ describe.skipIf(!databaseUrl)("bot access with an API key, through the composed 
     expect((await api("/models", {}, token)).status).toBe(401);
   });
 
+  it("binds omitted resource indicators to MCP through authorization and refresh", async () => {
+    const { clientId, authorize, tokenUrl } = await connectMcpClient();
+    const grant = await authorize({ omitResource: true });
+    expect((await mcp(grant.access_token)).status).toBe(200);
+    expect((await api("/models", {}, grant.access_token)).status).toBe(401);
+
+    const refresh = await handles.app.request(tokenUrl, {
+      method: "POST",
+      body: new URLSearchParams({
+        client_id: clientId,
+        grant_type: "refresh_token",
+        refresh_token: grant.refresh_token,
+      }),
+    });
+    expect(refresh.status).toBe(200);
+    const current = (await refresh.json()) as { access_token: string };
+    expect((await mcp(current.access_token)).status).toBe(200);
+  });
+
   it("keeps a disconnected client's credentials revoked after it is approved again", async () => {
     const { clientId, authorize, tokenUrl, resource } = await connectMcpClient();
     const old = await authorize();
@@ -278,6 +298,63 @@ describe.skipIf(!databaseUrl)("bot access with an API key, through the composed 
     expect(refresh.status).toBe(400);
   });
 
+  it("revokes an MCP client's refresh token, with and without a token type hint", async () => {
+    const revocations = async (clientId: string) =>
+      (
+        await handles.prisma.oauthRefreshToken.findMany({
+          where: { clientId },
+          select: { revoked: true },
+        })
+      ).map((row) => row.revoked !== null);
+    const revoked = async (token_type_hint?: string) => {
+      const { clientId, authorize, tokenUrl, resource } = await connectMcpClient();
+      const post = (url: string, params: Record<string, string>) =>
+        handles.app.request(url, {
+          method: "POST",
+          body: new URLSearchParams({ client_id: clientId, ...params }),
+        });
+      const { refresh_token } = await authorize();
+      expect(await revocations(clientId)).toEqual([false]);
+
+      const response = await post(`${origin}/api/auth/oauth2/revoke`, {
+        token: refresh_token,
+        ...(token_type_hint ? { token_type_hint } : {}),
+      });
+
+      // RFC 7009 answers a revocation with an empty body.
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("");
+      expect(await revocations(clientId)).toEqual([true]);
+      const refreshed = await post(tokenUrl, {
+        grant_type: "refresh_token",
+        resource,
+        refresh_token,
+      });
+      expect(refreshed.status).toBe(400);
+    };
+
+    await revoked("refresh_token");
+    // Without a hint the endpoint tries the token as an access token, then as a refresh token.
+    await revoked();
+  });
+
+  it("answers an MCP access token at the revocation endpoint with unsupported_token_type", async () => {
+    const { clientId, authorize } = await connectMcpClient();
+    const { access_token } = await authorize();
+
+    const response = await handles.app.request(`${origin}/api/auth/oauth2/revoke`, {
+      method: "POST",
+      body: new URLSearchParams({
+        client_id: clientId,
+        token: access_token,
+        token_type_hint: "access_token",
+      }),
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "unsupported_token_type" });
+  });
+
   it("limits signed-in MCP requests per account and client", async () => {
     const { authorize } = await connectMcpClient();
     const { access_token: token } = await authorize();
@@ -291,6 +368,41 @@ describe.skipIf(!databaseUrl)("bot access with an API key, through the composed 
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it("checks access again when fetching a listed avatar", async () => {
+    const id = await owner.createBot("Temporary");
+    const models = (await (await api("/models")).json()) as {
+      data: Array<{ id: string; avatar: string }>;
+    };
+    const { avatar } = models.data.find((model) => model.id === id)!;
+    expect(avatar).toMatch(/^\/api\/v1\//);
+    const headers = { authorization: `Bearer ${key.key}` };
+    const image = await handles.app.request(avatar, { headers });
+    expect(image.status).toBe(200);
+    expect(image.headers.get("content-type")).toBe("image/png");
+    expect(image.headers.get("cache-control")).toBe("no-store");
+    expect((await handles.app.request(avatar)).status).toBe(401);
+    const photo =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    expect((await owner.call("bots/update", { botId: id, color: photo })).status).toBe(200);
+    const updated = await handles.app.request(avatar, { headers });
+    expect(updated.headers.get("content-type")).toBe("image/jpeg");
+    expect(new Uint8Array(await updated.arrayBuffer()).slice(0, 2)).toEqual(
+      new Uint8Array([255, 216]),
+    );
+
+    const outsider = await signUp("outsider");
+    await outsider.confirm();
+    const created = await outsider.call("apiKeys/create", { name: "other" });
+    expect(created.status).toBe(200);
+    const otherKey = (created.body as { key: string }).key;
+    const denied = await handles.app.request(avatar, {
+      headers: { authorization: `Bearer ${otherKey}` },
+    });
+    expect(denied.status).toBe(404);
+    expect((await owner.call("bots/archive", { botId: id })).status).toBe(200);
+    expect((await handles.app.request(avatar, { headers })).status).toBe(404);
   });
 
   it("refuses a revoked key", async () => {

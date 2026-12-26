@@ -3,6 +3,7 @@ import {
   BACKGROUND_HELPER_TRIGGER,
   BACKGROUND_RUN_TRIGGERS,
   blocksToAgentHistoryText,
+  CHAT_WAITING_RUN_TRIGGERS,
   HELPER_RESULT_TRIGGER,
   isConversationalRun,
   messagingChannelId,
@@ -15,9 +16,10 @@ import {
   withTransactionRetry,
 } from "../database/transaction-retry.js";
 import { HOLDS_CHAT } from "../runs/chat-holding-runs.js";
+import { spacePaused } from "../spaces/space-pause.js";
 import { appendEventInTransaction } from "./events.js";
 import { mayBeChannelMessage, readMessageBlocks, storedMessageBlocks } from "./message-blocks.js";
-import { createThreadMessageInTransaction } from "./messages.js";
+import { createThreadMessageInTransaction, findNewerReplyInput } from "./messages.js";
 
 export interface ClaimSteeringInput {
   threadId: string;
@@ -44,8 +46,26 @@ export async function claimSteering(
   prisma: PrismaClient,
   input: ClaimSteeringInput,
 ): Promise<ClaimedSteeringMessage[]> {
-  // Runs claim before every model turn, so a briefly saturated pool must not fail the run.
-  return withTransactionRetry(() => claimSteeringOnce(prisma, input));
+  // A committed message addressed to this run or waiting for a run is the only
+  // reason to enter the locking transaction. Concurrent sends after this snapshot
+  // stay pending for the next steering check or continuation. Never claim from
+  // this broad probe — the transaction checks the lease, sender and channel.
+  return withTransactionRetry(async () => {
+    if (
+      prisma.steeringMessage &&
+      !(await prisma.steeringMessage.findFirst({
+        where: {
+          botId: input.botId,
+          OR: [{ runId: null }, { runId: input.runId }],
+          id: input.seenIds.length ? { notIn: input.seenIds } : undefined,
+        },
+        select: { id: true },
+      }))
+    )
+      return [];
+    // Runs claim before every model turn, so a briefly saturated pool must not fail the run.
+    return claimSteeringOnce(prisma, input);
+  });
 }
 
 async function claimSteeringOnce(
@@ -69,7 +89,7 @@ async function claimSteeringOnce(
         userId: true,
         trigger: true,
         delegatedFromRunId: true,
-        sourceMessage: { select: { id: true, blocks: true } },
+        sourceMessage: { select: { id: true, blocks: true, threadId: true } },
       },
     });
     if (!run || run.trigger === "created") return [];
@@ -137,7 +157,11 @@ async function claimSteeringOnce(
             ? [pendingWhere, { runId: input.runId }]
             : [{ runId: input.runId }],
         message: {
-          threadId: input.threadId,
+          // A direct reply lives in the chat with the helper's card. Never read
+          // other messages from that chat or another helper's replies.
+          ...(run.trigger === BACKGROUND_HELPER_TRIGGER && run.sourceMessage
+            ? { threadId: run.sourceMessage.threadId, replyToMessageId: run.sourceMessage.id }
+            : { threadId: input.threadId }),
           // Private follow-ups remain unclaimed for the existing private continuation.
           ...(channelId
             ? { blocks: { array_contains: [{ kind: "channel_message", channelId }] } }
@@ -271,6 +295,35 @@ export async function discardAnsweredSteering(
   });
 }
 
+/**
+ * Settle a completed run's steering: what it claimed is answered, and so is what a continuation
+ * was started for even if its runtime never claimed it, since releasing that would start the same
+ * continuation again, without end. Anything else handed to it waits for a run of its own.
+ */
+export async function settleCompletedRunSteering(tx: Prisma.TransactionClient, runId: string) {
+  const { threadId, sourceMessage } = await tx.run.findUniqueOrThrow({
+    where: { id: runId },
+    select: { threadId: true, sourceMessage: { select: { threadId: true, seq: true } } },
+  });
+  await tx.steeringMessage.deleteMany({
+    where: {
+      runId,
+      OR: [
+        { claimedAt: { not: null } },
+        // A helper run's source is in its parent thread, and seq counts within one thread.
+        ...(sourceMessage
+          ? [{ message: { threadId: sourceMessage.threadId, seq: { lte: sourceMessage.seq } } }]
+          : []),
+      ],
+    },
+  });
+  // Late replies in the parent chat stay bound until the helper returns its result.
+  await tx.steeringMessage.updateMany({
+    where: { runId, message: { threadId } },
+    data: { runId: null },
+  });
+}
+
 /** Release steering a failed reply never answered. Return whether its source can be retried. */
 export async function settleFailedRunSteering(
   tx: Prisma.TransactionClient,
@@ -290,7 +343,9 @@ export async function settleFailedRunSteering(
   await tx.steeringMessage.updateMany({
     where: {
       runId: input.runId,
-      message: sourceMessage ? { seq: { gt: sourceMessage.seq } } : undefined,
+      message: sourceMessage
+        ? { threadId: input.threadId, seq: { gt: sourceMessage.seq } }
+        : undefined,
     },
     data: { runId: null },
   });
@@ -302,32 +357,24 @@ export async function settleFailedRunSteering(
   ) {
     return false;
   }
-  const newer = await tx.message.findFirst({
-    where: { threadId: input.threadId, role: "user", seq: { gt: sourceMessage.seq } },
-    select: { id: true },
+  const newer = await findNewerReplyInput(tx, {
+    threadId: input.threadId,
+    afterSeq: sourceMessage.seq,
   });
   return !newer;
 }
 
 /**
- * Queue one follow-up when this bot still has unclaimed steering and no live run. A Space being
- * deleted gets it too: its messages were accepted, and the executor holds the run until the
- * deletion ends or is called off.
+ * Under the thread lock, queue one follow-up when this bot has unclaimed steering and no live run.
+ * A Space being deleted gets it too: its messages were accepted, and the executor holds the run
+ * until the deletion ends or is called off. A paused Space's steering waits until it resumes.
+ * Messages from people go ahead of unstarted bot messages and scheduled tasks.
  */
 export async function createPendingSteeringRun(
   tx: Prisma.TransactionClient,
   input: { spaceId: string; threadId: string; botId: string },
 ): Promise<string | null> {
-  const active = await tx.run.findFirst({
-    where: {
-      threadId: input.threadId,
-      botId: input.botId,
-      status: { in: [...QUEUE_HOLDING_RUN_STATUSES] },
-      ...HOLDS_CHAT,
-    },
-    select: { id: true },
-  });
-  if (active) return null;
+  if (await spacePaused(tx, input.spaceId)) return null;
   const pending = await tx.steeringMessage.findMany({
     where: {
       botId: input.botId,
@@ -342,9 +389,38 @@ export async function createPendingSteeringRun(
   // together. The app and the owner's direct line are one private conversation, answered first.
   // One sender too: the run acts with that person's accounts, and the rest get their own
   // continuation next.
-  const origin = pending.some((item) => steeringOrigin(item) === "private")
+  let origin = pending.some((item) => steeringOrigin(item) === "private")
     ? "private"
     : steeringOrigin(pending[0]!);
+  let automatic = origin === "webhook" || origin === "routine";
+  const blockingRun = (ignoreWaitingAutomation: boolean) =>
+    tx.run.findFirst({
+      where: {
+        threadId: input.threadId,
+        botId: input.botId,
+        status: { in: [...QUEUE_HOLDING_RUN_STATUSES] },
+        ...HOLDS_CHAT,
+        AND: ignoreWaitingAutomation
+          ? {
+              NOT: {
+                status: "queued",
+                startedAt: null,
+                trigger: { in: [...CHAT_WAITING_RUN_TRIGGERS] },
+              },
+            }
+          : undefined,
+      },
+      select: { id: true },
+    });
+  if (await blockingRun(!automatic)) {
+    // A blocked webhook or handover must not keep a person in a channel waiting too.
+    const channel = automatic
+      ? pending.map(steeringOrigin).find((candidate) => candidate.startsWith("channel:"))
+      : undefined;
+    if (!channel || (await blockingRun(true))) return null;
+    origin = channel;
+    automatic = false;
+  }
   const userId = pending.find((item) => steeringOrigin(item) === origin)!.userId;
   const batch = pending.filter((item) => steeringOrigin(item) === origin && item.userId === userId);
   const source = batch.at(-1)!;
@@ -355,10 +431,9 @@ export async function createPendingSteeringRun(
       botId: input.botId,
       threadId: input.threadId,
       userId,
-      prompt:
-        origin === "webhook" || origin === "routine"
-          ? blocksToAgentHistoryText(storedMessageBlocks(source.message))
-          : STEERING_CONTINUATION_PROMPT,
+      prompt: automatic
+        ? blocksToAgentHistoryText(storedMessageBlocks(source.message))
+        : STEERING_CONTINUATION_PROMPT,
       status: "queued",
     },
   });
@@ -373,15 +448,12 @@ export async function createPendingSteeringRun(
       // A private continuation is a follow-up the owner wrote only when every message in it came
       // from the app; one direct-line delivery keeps it messaging, so it is never owner-started.
       // Rows queued before origins were recorded are recognized by their channel message.
-      trigger:
-        origin === "webhook" || origin === "routine"
-          ? origin
-          : origin === "private" &&
-              batch.every(
-                (item) => item.originTrigger === null && !mayBeChannelMessage(item.message),
-              )
-            ? "follow_up"
-            : "messaging",
+      trigger: automatic
+        ? origin
+        : origin === "private" &&
+            batch.every((item) => item.originTrigger === null && !mayBeChannelMessage(item.message))
+          ? "follow_up"
+          : "messaging",
       sourceMessageId: source.message.id,
       ...(modelPin ?? {}),
     },

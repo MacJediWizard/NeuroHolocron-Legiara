@@ -1,15 +1,20 @@
-/// <reference path="./linkify-it.d.ts" />
-
 import type { MessageBlock } from "@rakazo/contracts";
 import { httpUrl } from "@rakazo/contracts";
 import { urlSite } from "@rakazo/core/egress";
-import LinkifyIt from "linkify-it";
+import {
+  chatParser,
+  normalizeMarkdownUrl,
+  protocolPattern,
+  sanitizeMarkdownUrl,
+} from "@rakazo/core/user-markdown";
 import type { ReactNode } from "react";
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 
-import remarkGfm from "remark-gfm";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
+export {
+  linkifyExplicitUrls,
+  plainTextLinkParts,
+  sanitizeMarkdownUrl,
+} from "@rakazo/core/user-markdown";
 
 export type ChatMarkdownProps = {
   children: string;
@@ -56,27 +61,29 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const mentionParser = unified().use(remarkParse).use(remarkGfm);
+type MentionParser = Pick<typeof chatParser, "parse">;
 
-type MentionTrees = Map<string, ReturnType<typeof mentionParser.parse> | null>;
+type MentionTrees = Map<string, ReturnType<typeof chatParser.parse> | null>;
 
-function rewriteOutsideCode(
+const literalNodes = new Set(["code", "inlineCode", "math", "inlineMath"]);
+
+function rewriteProse(
   text: string,
   rewrite: (part: string) => string,
   trees: MentionTrees,
+  parser: MentionParser,
   skipLinks = false,
 ) {
   if (trees.get(text) === null) return text;
   try {
-    const tree = trees.get(text) ?? mentionParser.parse(text);
+    const tree = trees.get(text) ?? parser.parse(text);
     trees.set(text, tree);
     let result = "";
     let offset = 0;
     function visit(node: typeof tree | (typeof tree.children)[number]) {
       if (
         node.type === "link" ||
-        node.type === "code" ||
-        node.type === "inlineCode" ||
+        literalNodes.has(node.type) ||
         (skipLinks &&
           ["link", "image", "linkReference", "imageReference", "definition"].includes(node.type))
       ) {
@@ -105,18 +112,19 @@ function rewriteOutsideCode(
   }
 }
 const MODEL_MENTION_LINK = /\[([^\]\n]*)\]\(\s*<?rakazo-mention:[^)\n]*\)/gi;
-const OPENS_WITH_BLOCK = /^\s*(#|>|\||```|~~~|[-*+]\s|\d+[.)]\s)/;
+const OPENS_WITH_BLOCK = /^\s*(#|>|\||```|~~~|[$]{2,}|\\\[|[-*+]\s|\d+[.)]\s)/;
 
 function linkFirstName(
   text: string,
   name: string,
   link: string,
   trees: MentionTrees,
+  parser: MentionParser,
 ): string | undefined {
   const pattern = new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`, "u");
   if (!pattern.test(text)) return undefined;
   let placed = false;
-  const result = rewriteOutsideCode(
+  const result = rewriteProse(
     text,
     (part) => {
       if (placed) return part;
@@ -126,6 +134,7 @@ function linkFirstName(
       });
     },
     trees,
+    parser,
     true,
   );
   return placed ? result : undefined;
@@ -138,11 +147,12 @@ function linkFirstName(
 export function withMentions(
   texts: readonly string[],
   mentions: readonly { id: string; name: string }[],
+  parser: MentionParser = chatParser,
 ): string[] {
   const trees: MentionTrees = new Map();
   // Only links placed here draw as mentions; ones already in the text keep just their name.
   const result = texts.map((text) =>
-    rewriteOutsideCode(text, (part) => part.replace(MODEL_MENTION_LINK, "$1"), trees),
+    rewriteProse(text, (part) => part.replace(MODEL_MENTION_LINK, "$1"), trees, parser),
   );
   if (result.length === 0) return result;
   for (const mention of mentions) {
@@ -150,7 +160,7 @@ export function withMentions(
     if (!name) continue;
     const link = `[${name.replace(/[\\[\]*_`<>]/g, "\\$&")}](${MENTION_URL_PREFIX}${encodeURIComponent(mention.id)})`;
     const placed = result.some((text, index) => {
-      const linked = linkFirstName(text, name, link, trees);
+      const linked = linkFirstName(text, name, link, trees, parser);
       if (linked !== undefined) result[index] = linked;
       return linked !== undefined;
     });
@@ -170,6 +180,7 @@ export function withMentions(
 export function withBlockMentions(
   blocks: readonly MessageBlock[],
   mentions: readonly { id: string; name: string }[],
+  parser?: MentionParser,
 ): MessageBlock[] {
   const prose = blocks.flatMap((block, index) =>
     block.kind === "text" || (block.kind === "progress" && !block.activity) ? [index] : [],
@@ -177,6 +188,7 @@ export function withBlockMentions(
   const texts = withMentions(
     prose.map((index) => (blocks[index] as { text: string }).text),
     mentions,
+    parser,
   );
   return blocks.map((block, index) => {
     const prosePosition = prose.indexOf(index);
@@ -186,158 +198,33 @@ export function withBlockMentions(
   });
 }
 
-type LinkifyRules = {
-  set(options: { fuzzyLink: boolean }): unknown;
-  add(schema: string, definition: null): unknown;
-};
-
-type LinkifyParser = {
-  set(options: { linkify: boolean }): unknown;
-  linkify: LinkifyRules;
-};
-
-type ExplicitLinkMatch = {
-  index: number;
-  lastIndex: number;
-  url: string;
-};
-
-type ExplicitLinkify = LinkifyRules & {
-  match(text: string): ExplicitLinkMatch[] | null;
-};
-
-function applyExplicitLinkRules(linkify: LinkifyRules) {
-  linkify.set({ fuzzyLink: false });
-  linkify.add("ftp:", null);
-  linkify.add("//", null);
-}
-
-/**
- * Turn bare http(s) URLs and email addresses into links, as the web renderer's GFM autolinks
- * do. Bare domains stay text: fuzzy matching would also link file names like setup.py or
- * notes.md. ftp: and protocol-relative URLs stay text because sanitizeMarkdownUrl would not
- * open them.
- */
-export function linkifyExplicitUrls<T extends LinkifyParser>(parser: T): T {
-  parser.set({ linkify: true });
-  applyExplicitLinkRules(parser.linkify);
-  return parser;
-}
-
-const plainTextLinkify: ExplicitLinkify = new LinkifyIt();
-applyExplicitLinkRules(plainTextLinkify);
-
-const protocolPattern = /^([a-z][a-z\d+.-]*):/i;
-const safeProtocols = new Set(["http", "https", "mailto", "tel"]);
-
-export type PlainTextPart =
-  | { type: "text"; value: string }
-  | { type: "link"; value: string; href: string }
-  | { type: "page"; value: string; pageId: string };
-
-// The link pageReply puts before a sent reply: `[title](page:<pageId>)`, title brackets escaped.
-// The bound fits any escaped title and keeps unclosed brackets from rescanning the message.
-const PLAIN_PAGE_LINK = /\[((?:\\[\\[\]]|[^\\[\]\n]){0,400})\]\(page:([A-Za-z0-9_-]{1,64})\)/g;
-
-function appendPlainText(parts: PlainTextPart[], value: string) {
-  if (!value) return;
-  const previous = parts.at(-1);
-  if (previous?.type === "text") {
-    previous.value += value;
-    return;
-  }
-  parts.push({ type: "text", value });
-}
-
-/**
- * User bubbles stay plain text: markdown remains characters, except a page link, which opens the
- * page as it does in bot messages. Links use the bot messages' autolinker, so a balanced
- * parenthesis stays inside the URL and one wrapping the prose does not.
- */
-export function plainTextLinkParts(text: string): PlainTextPart[] {
-  const parts: PlainTextPart[] = [];
-  let cursor = 0;
-  for (const match of text.matchAll(PLAIN_PAGE_LINK)) {
-    if (match.index > cursor) parts.push(...urlLinkParts(text.slice(cursor, match.index)));
-    const value = match[1]!.replace(/\\([\\[\]])/g, "$1");
-    parts.push({ type: "page", value, pageId: match[2]! });
-    cursor = match.index + match[0].length;
-  }
-  if (cursor === 0) return urlLinkParts(text);
-  if (cursor < text.length) parts.push(...urlLinkParts(text.slice(cursor)));
-  return parts;
-}
-
-function urlLinkParts(text: string): PlainTextPart[] {
-  const matches = plainTextLinkify.match(text);
-  if (!matches || matches.length === 0) return [{ type: "text", value: text }];
-
-  const parts: PlainTextPart[] = [];
-  let cursor = 0;
-  for (const match of matches) {
-    if (match.index < cursor || match.lastIndex <= match.index) continue;
-    const value = text.slice(match.index, match.lastIndex);
-    const href = sanitizeMarkdownUrl(match.url);
-    appendPlainText(parts, text.slice(cursor, match.index));
-    if (!href) {
-      appendPlainText(parts, value);
-      cursor = match.lastIndex;
-      continue;
-    }
-    parts.push({ type: "link", value, href });
-    cursor = match.lastIndex;
-  }
-
-  appendPlainText(parts, text.slice(cursor));
-  return parts.length > 0 ? parts : [{ type: "text", value: text }];
-}
-
-export function sanitizeMarkdownUrl(url: string, allowRelative = false): string | undefined {
-  const value = url.trim();
-  const protocol = value.match(protocolPattern)?.[1]?.toLowerCase();
-
-  if (protocol) return safeProtocols.has(protocol) ? value : undefined;
-  if (
-    allowRelative &&
-    (value.startsWith("/") ||
-      value.startsWith("./") ||
-      value.startsWith("../") ||
-      value.startsWith("#"))
-  ) {
-    return value;
-  }
-  return undefined;
-}
-
 const httpUrlProtocols = new Set(["http:", "https:"]);
 
 function markdownLinkBase(appOrigin?: string | null) {
-  if (!appOrigin) return "https://app.invalid";
+  if (!appOrigin) return undefined;
   try {
     return new URL(appOrigin).origin;
   } catch {
-    return "https://app.invalid";
+    return undefined;
+  }
+}
+
+function externalMarkdownLink(url: string, appOrigin?: string | null): URL | undefined {
+  const value = normalizeMarkdownUrl(url);
+  if (!protocolPattern.test(value) && !/^[/\\]{2}/.test(value)) return undefined;
+  const base = markdownLinkBase(appOrigin);
+  try {
+    const parsed = new URL(value, base ?? "https://app.invalid");
+    if (!httpUrlProtocols.has(parsed.protocol)) return undefined;
+    if (parsed.origin === base) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
   }
 }
 
 export function markdownLinkRequiresConfirmation(url: string, appOrigin?: string | null): boolean {
-  const value = url.trim();
-  if (!value) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(value, markdownLinkBase(appOrigin));
-  } catch {
-    return false;
-  }
-  if (!httpUrlProtocols.has(parsed.protocol)) return false;
-  const explicitDestination = /^[a-z][a-z\d+.-]*:/i.test(value) || value.startsWith("//");
-  if (!explicitDestination) return false;
-  if (!appOrigin) return true;
-  try {
-    return parsed.origin !== new URL(appOrigin).origin;
-  } catch {
-    return true;
-  }
+  return externalMarkdownLink(url, appOrigin) !== undefined;
 }
 
 /**
@@ -348,14 +235,18 @@ export function markdownLinkSite(url: string): string | undefined {
   return urlSite(url);
 }
 
+/** Sites a reader opens without the prompt, or "all" once they turned the prompt off. */
+export type TrustedLinkSites = readonly string[] | "all";
+
 /** Whether a link shows the external-link prompt: it leaves the app to a site not trusted. */
 export function markdownLinkNeedsPrompt(
   url: string,
   appOrigin?: string | null,
-  trustedSites: readonly string[] = [],
+  trustedSites: TrustedLinkSites = [],
 ): boolean {
-  if (!markdownLinkRequiresConfirmation(url, appOrigin)) return false;
-  const site = markdownLinkSite(url);
+  const destination = externalMarkdownLink(url, appOrigin);
+  if (!destination || trustedSites === "all") return false;
+  const site = markdownLinkSite(destination.href);
   return !site || !trustedSites.includes(site);
 }
 
@@ -399,11 +290,7 @@ export function sanitizeMarkdownImageUrl(url: string): string | undefined {
 const inlineImagePattern = /^data:image\/(?:png|gif|jpe?g|webp);base64,[a-z\d+/=]+$/i;
 const MAX_INLINE_IMAGE_URL_LENGTH = 1024 * 1024;
 
-/**
- * Markdown images in bot output never fetch on their own: an image URL can carry conversation
- * data to any host the moment a reply renders. Only embedded raster data renders at once; a
- * remote image waits for the reader's tap unless they turned on loading web images.
- */
+/** Embedded raster images need no network request, so the web image setting does not apply. */
 export function inlineMarkdownImageSrc(url: string): string | undefined {
   const value = url.trim();
   return value.length <= MAX_INLINE_IMAGE_URL_LENGTH && inlineImagePattern.test(value)
@@ -633,10 +520,13 @@ export function closeUnterminatedFence(markdown: string): string {
   return openFence ? `${markdown}\n${openFence.marker.repeat(openFence.length)}` : markdown;
 }
 
-/**
- * A fence explicitly marked as plain text, such as a draft email: it wraps in the body font. Every
- * other fence, including one with no language, keeps the monospaced font and sideways scrolling.
- */
-export function isProseFence(language: string): boolean {
-  return ["text", "txt", "plaintext"].includes(language.toLowerCase());
+/** Plain-text drafts wrap, but diagrams need fixed-width columns and horizontal scrolling. */
+export function isProseFence(language: string, code: string): boolean {
+  if (!["text", "txt", "plaintext"].includes(language.toLowerCase())) return false;
+
+  let drawingLines = 0;
+  for (const line of code.split("\n")) {
+    if (/[\u2500-\u257f]|\+[-=]{2,}\+|\|.*\|/.test(line) && ++drawingLines === 2) return false;
+  }
+  return true;
 }

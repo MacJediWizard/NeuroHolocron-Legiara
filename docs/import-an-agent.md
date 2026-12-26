@@ -6,7 +6,7 @@ have.
 
 Open **Settings → General** and choose **Import an agent**, then pick where the agent comes from.
 Your first bot's opening question also offers **Move from another assistant**, which opens it.
-Import is available in the web app and the desktop app.
+Import is available in the web app, the desktop app, and for Grok Bot `.zip` exports on iOS and Android.
 
 ## From OpenClaw or Hermes
 
@@ -31,8 +31,11 @@ Grok Bot has no export button, so one Bot writes down every Bot's setup:
    together.
 3. Every Bot in the export is ticked. Untick any you don't want and choose **Import**. Each one
    comes over with what its review would tick by default. Open a Bot with its arrow to review
-   and change its choices before it is imported. If some Bots can't be imported, the others
-   still are, and the list says why for each one left.
+   and change its choices before it is imported, including opting into any workspace text files
+   from the archive (workspace files start unticked, and credentials are never imported as
+   workspace files). Explicit groups in the export are listed below the Bots and restored with
+   the members you import (a group needs at least 2 imported bots). If some Bots or groups can't
+   be imported, the others still are, and the list says why for each one left.
 
 Exports written for Hermes Agent's or OpenMausBot's Grok Bot importers use the same format and
 import here too.
@@ -63,9 +66,16 @@ Bot's computer and sign-ins stay in Grok Bot.
 ## From Legiara
 
 A bot's **Export** saves its setup as a file, for instance to bring it over from another Legiara
-server or account:
+server or account. To save several bots at once, open the space's settings and choose **Export**
+next to **Bots**: tick the bots, or a group to tick all of its bots, and you get one `.zip` with
+each bot's export file in it. A bot that is too large for Import an agent to take, or that cannot
+be exported, is named instead and nothing downloads.
 
-1. Pick **Legiara** and choose **Choose bot exports** for one or more export files (up to 16 MiB each).
+1. Pick **Legiara** and choose **Choose bot exports** for one or more export files (up to 16 MiB each)
+   or `.zip` files of them. Each export in a `.zip` is its own bot. Other files in it are skipped,
+   except a file named like an export (`…-export.json`) that is too large or cannot be read, which
+   is listed with why. One import takes up to 100 bots and about 4 million characters, so for a
+   large `.zip` untick some bots and import the rest after.
 2. One export opens its review. Several are listed, all ticked, as for Grok Bot: choose
    **Import**, or open one with its arrow to review it first. A chosen file that holds no export
    is listed with why, and the others still import. The list stays open until every bot in it
@@ -98,15 +108,16 @@ Before anything is created, you name the bot and see what the import found, one 
 item. Everything is ticked to start with; open a row to read its items and untick what you do
 not want:
 
-| Item                                          | Becomes                                                                  |
-| --------------------------------------------- | ------------------------------------------------------------------------ |
-| Instructions (`SOUL.md`, `AGENTS.md`, …)      | The new bot's instructions                                               |
-| Memory (`MEMORY.md`, `USER.md`, daily notes)  | The bot's memory, or memory shared by all your bots                      |
-| Skills                                        | Skills in the library all your bots share                                |
-| Model                                         | The bot's model, when you have that provider connected or import its key |
-| MCP servers                                   | MCP servers the bot asks before using                                    |
+| Item                                         | Becomes                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------ |
+| Instructions (`SOUL.md`, `AGENTS.md`, …)     | The new bot's instructions                                               |
+| Memory (`MEMORY.md`, `USER.md`, daily notes) | The bot's memory, or memory shared by all your bots                      |
+| Skills                                       | Skills in the library all your bots share                                |
+| Model                                        | The bot's model, when you have that provider connected or import its key |
+| MCP servers                                  | MCP servers the bot asks before using                                    |
 | Scheduled jobs, Grok Bot and Legiara routines | Routines, paused until you turn them on                                  |
-| API keys                                      | Model connections, only when you tick **Include API keys**               |
+| Workspace files (Grok Bot)                   | Files in the new bot's own workspace, only when you tick them            |
+| API keys                                     | Model connections, only when you tick **Include API keys**               |
 
 Routines arrive paused, and the bot asks before it uses an MCP server. A skill that carries
 code or files, untouched defaults the old agent wrote, and text that looks like it contains a key

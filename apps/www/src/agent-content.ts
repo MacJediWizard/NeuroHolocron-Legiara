@@ -29,6 +29,10 @@ ${HOME_CHANNELS.map((channel) => `- ${channel.name}${channel.selfHosted ? ` (${h
 
 ${HOME_FEATURE_KINDS.map((kind) => `- **${home.features.items[kind].title}:** ${home.features.items[kind].body}`).join("\n")}
 
+## ${home.security.heading}
+
+${home.security.items.map((item) => `- **${item.title}:** ${item.body}`).join("\n")}
+
 ## ${home.testimonials.heading}
 
 ${home.testimonials.items.map((item) => `> ${item.quote}\n>\n> — ${item.attribution}`).join("\n\n")}
@@ -37,15 +41,13 @@ ${home.testimonials.items.map((item) => `> ${item.quote}\n>\n> — ${item.attrib
 
 ${home.selfHost.copy}
 
-${home.selfHost.features.map((feature) => `- **${feature.title}:** ${feature.body}`).join("\n")}
-
-${home.selfHost.worksWith}: ${HOME_MODEL_PROVIDERS.join(", ")}.
+${home.models.heading}: ${HOME_MODEL_PROVIDERS.join(", ")}.
 
 ## ${home.openSource.heading}
 
 ${home.openSource.copy}
 
-[${home.openSource.cloudTitle}](${APP_URL}): ${home.openSource.cloudBadge}.
+[${home.openSource.cloudTitle}](${APP_URL})
 
 ## FAQ
 
@@ -70,6 +72,7 @@ ${home.cta.copy}
 - [OpenClaw comparison](https://legiara.com/openclaw-alternative/)
 - [Alternatives](https://legiara.com/alternatives/)
 - [Docs](https://legiara.com/docs/)
+- [Changelog](https://legiara.com/changelog/)
 - [Integrations](https://legiara.com/integrations/)
 - [Sandboxes for AI agents](https://legiara.com/sandboxes/)
 - [Integration platforms for AI agents](https://legiara.com/integration-platforms/)

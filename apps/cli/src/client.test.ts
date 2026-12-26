@@ -26,6 +26,12 @@ describe("readEvents", () => {
       { event: "message", data: "[DONE]" },
     ]);
   });
+
+  it("ends the last event at EOF without a blank line and drops a cut-off line", async () => {
+    const events = [];
+    for await (const event of readEvents(streamOf('data: [DONE]\ndata: {"cho'))) events.push(event);
+    expect(events).toEqual([{ event: "message", data: "[DONE]" }]);
+  });
 });
 
 describe("createClient", () => {
@@ -55,6 +61,11 @@ describe("createClient", () => {
       "https://",
     );
     expect(() => createClient({ url: "http://localhost:5173", key: "rkz_key" })).not.toThrow();
+  });
+
+  it("rejects a successful HTTP response without a reply stream", async () => {
+    const client = createClient(config, async () => new Response(null, { status: 204 }));
+    await expect(client.chat("Scout", "hi").next()).rejects.toMatchObject({ status: 502 });
   });
 
   it("fails a reply whose stream ends before it finishes", async () => {
@@ -96,5 +107,14 @@ describe("createClient", () => {
       Response.json({ error: { message: "Invalid API key" } }, { status: 401 }),
     );
     await expect(client.bots()).rejects.toEqual(new ApiError(401, "Invalid API key"));
+  });
+
+  it("falls back to the status text when a proxy answers instead of the API", async () => {
+    const client = createClient(
+      config,
+      async () =>
+        new Response("<html>Bad gateway</html>", { status: 502, statusText: "Bad Gateway" }),
+    );
+    await expect(client.bots()).rejects.toEqual(new ApiError(502, "Bad Gateway"));
   });
 });

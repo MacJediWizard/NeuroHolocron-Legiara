@@ -1,9 +1,10 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { Bot, ExportManifest, MemoryDocument, Routine } from "@rakazo/contracts";
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from "@rakazo/contracts";
+import { AGENT_IMPORT_ARCHIVE_LIMITS, openExportArchive } from "@rakazo/core";
 import {
   activeBotId,
   captureScreenshot,
@@ -425,7 +426,7 @@ test("an import and its MCP server stay in their tab's Space when another tab sw
 
   // The imported server's approval card and the MCP overlay act in this tab's Space too.
   const card = page.getByTestId("mcp-approval-card");
-  await card.getByRole("button", { name: "Approve", exact: true }).click();
+  await card.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(card.getByText("Connected")).toBeVisible();
   await page.getByRole("button", { name: "Connect apps", exact: true }).click();
   await openIntegrationsAdd(page, "Manage MCP servers");
@@ -525,8 +526,13 @@ test("imports a Grok Bot export as a new bot", async ({ page }, testInfo) => {
     panel.getByRole("button", { name: "Create", exact: true }),
     "bots/importCreate",
   );
+  // The list stays open while Wren can still be imported.
+  await expect(grok.getByRole("img", { name: "Imported" })).toBeVisible();
+  await expect(grok.getByRole("button", { name: "Import 1 Bot" })).toBeVisible();
+  const bramble = (await rpc<Bot[]>(page, "bots/list", {})).find((bot) => bot.name === "Bramble")!;
+  await page.goto(`/app/${bramble.id}`);
   await expect(page.getByPlaceholder("Message Bramble")).toBeVisible();
-  const botId = activeBotId(page);
+  const botId = bramble.id;
   expect((await rpc<Bot>(page, "bots/get", { botId })).instructions).toBe("Keep replies short.");
   const memory = await rpc<MemoryDocument[]>(page, "memory/list", { botId });
   expect(memory.map((doc) => doc.path).sort()).toEqual(["MEMORY.md", "USER.md"]);
@@ -586,6 +592,73 @@ test("imports every Bot in a Grok Bot export at once", async ({ page }) => {
     botId: bots.find((bot) => bot.name === "Bramble")!.id,
   });
   expect(routines.every((routine) => !routine.active)).toBe(true);
+});
+
+test("restores explicit groups and opt-in workspace files from a Grok Bot export", async ({
+  page,
+}, testInfo) => {
+  const stamp = Date.now();
+  await signup(page, `grok-groups-${stamp}@rakazo.test`, "password12", "Grok Team User");
+  await completeOnboarding(page);
+  await page.goto("/app");
+  await page.waitForURL(/\/app\/[^/]+$/);
+
+  const panel = await openImport(page);
+  await origin(panel, "Grok Bot").click();
+  const grok = panel.getByTestId("agent-import-grok");
+  const exportDoc = JSON.stringify(
+    {
+      format: "grok-bot-export",
+      version: 1,
+      bots: [
+        {
+          export_id: "ada-1",
+          name: "Ada",
+          instructions: "Lead ops.",
+          workspace_files: [{ path: "docs/runbook.md", content: "# Runbook\nCheck alerts.\n" }],
+        },
+        { export_id: "ben-2", name: "Ben", instructions: "Design review." },
+      ],
+      groups: [{ export_id: "g-ops", name: "Ops Team", members: ["ada-1", "ben-2"] }],
+    },
+    null,
+    2,
+  );
+  await grok.getByRole("textbox", { name: "Paste the reply" }).fill(exportDoc);
+  await grok.getByRole("button", { name: "Continue" }).click();
+  await expect(grok.getByTestId("agent-import-grok-groups")).toContainText("Ops Team");
+  await captureScreenshot(page, testInfo, "agent-import-grok-groups");
+
+  await clickAndWaitForRpc(
+    page,
+    grok.getByRole("button", { name: "Review Ada" }),
+    "bots/importPreview",
+  );
+  const preview = panel.getByTestId("agent-import-preview");
+  const wsSection = preview.getByTestId("agent-import-workspace-files");
+  await expect(wsSection).toContainText("0 of 1");
+  await captureScreenshot(page, testInfo, "agent-import-grok-workspace-files");
+  await wsSection.getByRole("checkbox", { name: "docs/runbook.md" }).check();
+  await clickAndWaitForRpc(
+    page,
+    panel.getByRole("button", { name: "Create", exact: true }),
+    "bots/importCreate",
+  );
+
+  // Back in the picker with Ada imported: import Ben and restore Ops Team.
+  await clickAndWaitForRpc(
+    page,
+    grok.getByRole("button", { name: "Import 1 Bot" }),
+    "bots/importGroups",
+  );
+  await expect(page.getByPlaceholder("Message Ada")).toBeVisible();
+  const groups = await rpc<{ name: string; members: { name: string }[] }[]>(
+    page,
+    "groups/list",
+    {},
+  );
+  const ops = groups.find((group) => group.name === "Ops Team");
+  expect(ops?.members.map((member) => member.name)).toEqual(["Ada", "Ben"]);
 });
 
 test("imports bots from their Legiara exports", async ({ page, browser }, testInfo) => {
@@ -648,10 +721,64 @@ test("imports bots from their Legiara exports", async ({ page, browser }, testIn
   const instructions =
     "\n# Persona\r\n\r\nWarm and brief.  \r\n\r\n# Working instructions\r\n\r\nCheck the forecast first.\n\n";
   juniper.bot.instructions = instructions;
-  const otter = await exported(
-    (await exportBot("Otter", "Track the compost temperature.", "# Otter\n\nPile B runs hot.\n"))
-      .id,
+  const otterBot = await exportBot(
+    "Otter",
+    "Track the compost temperature.",
+    "# Otter\n\nPile B runs hot.\n",
   );
+  const otter = await exported(otterBot.id);
+  // Both garden bots saved at once, from their Space's settings.
+  await rpc(other, "groups/create", {
+    name: "Garden team",
+    botIds: [juniperBot.id, otterBot.id],
+  });
+  await other.goto("/app?settings=spaces");
+  await other.getByRole("button", { name: /^Manage / }).click();
+  await other.getByTestId("space-settings").getByRole("button", { name: "Export bots" }).click();
+  const choice = other.getByTestId("export-bots");
+  await choice.getByRole("checkbox", { name: "Garden team" }).click();
+  await expect(other.getByRole("button", { name: "Export 1 bot" })).toBeVisible();
+  await choice.getByRole("checkbox", { name: "Garden team" }).click();
+  await choice.getByRole("checkbox", { name: "Chief" }).click();
+  await expect(choice.getByRole("checkbox", { name: "Juniper" })).toBeChecked();
+  await captureScreenshot(other, testInfo, "export-bots");
+  const [download] = await Promise.all([
+    other.waitForEvent("download"),
+    other.getByRole("button", { name: "Export 2 bots" }).click(),
+  ]);
+  const zipped = testInfo.outputPath(download.suggestedFilename());
+  await download.saveAs(zipped);
+  // Each file in it is the bot's own Export, byte for byte.
+  const archive = openExportArchive(readFileSync(zipped), AGENT_IMPORT_ARCHIVE_LIMITS);
+  expect(archive.paths).toEqual(["juniper-export.json", "otter-export.json"]);
+  for (const [file, bot] of [
+    ["juniper-export.json", juniperBot],
+    ["otter-export.json", otterBot],
+  ] as const) {
+    const text = archive.read(file);
+    const single = await rpc<ExportManifest>(other, "export/bot", { botId: bot.id });
+    const { exportedAt } = JSON.parse(text) as ExportManifest;
+    expect(text).toBe(JSON.stringify({ ...single, exportedAt }, null, 2));
+  }
+  // Settings close as usual once the export is done.
+  await other.getByRole("button", { name: "Close user settings" }).click();
+  await expect(other.getByTestId("user-settings")).toHaveCount(0);
+  // A bot whose memory is more than one import carries is named, and nothing downloads.
+  const index = (await rpc<MemoryDocument[]>(other, "memory/list", { botId: juniperBot.id })).find(
+    (doc) => doc.path === "MEMORY.md",
+  )!;
+  await rpc(other, "memory/update", {
+    documentId: index.id,
+    content: "Bed 3 gets afternoon shade.\n".repeat(40_000),
+  });
+  await other.goto("/app?settings=spaces");
+  await other.getByRole("button", { name: /^Manage / }).click();
+  await other.getByTestId("space-settings").getByRole("button", { name: "Export bots" }).click();
+  await other.getByRole("button", { name: "Export 3 bots" }).click();
+  await expect(other.getByRole("alertdialog").getByRole("alert")).toHaveText(
+    "Too large to export: Juniper.",
+  );
+  await captureScreenshot(other, testInfo, "export-bots-refused");
   await elsewhere.close();
 
   await signup(page, `rakazo-import-${stamp}@rakazo.test`, "password12", "Import User");
@@ -749,4 +876,22 @@ test("imports bots from their Legiara exports", async ({ page, browser }, testIn
   const names = (await rpc<Bot[]>(page, "bots/list", {})).map((bot) => bot.name);
   expect(names).toEqual(expect.arrayContaining(["Juniper", "Otter"]));
   expect(names).not.toContain("Heron");
+
+  // The .zip of both garden bots lists each of them, ticked.
+  const fromZip = await openImport(page);
+  await origin(fromZip, "Legiara").click();
+  const zipBatch = fromZip.getByTestId("agent-import-rakazo");
+  await zipBatch.getByTestId("agent-import-rakazo-file").setInputFiles(zipped);
+  for (const name of ["Juniper", "Otter"]) {
+    await expect(zipBatch.getByRole("checkbox", { name })).toBeChecked();
+  }
+  await captureScreenshot(page, testInfo, "agent-import-rakazo-zip");
+  await clickAndWaitForRpc(
+    page,
+    zipBatch.getByRole("button", { name: "Import 2 bots" }),
+    "bots/importMany",
+  );
+  await expect(page.getByPlaceholder("Message Juniper")).toBeVisible();
+  const all = (await rpc<Bot[]>(page, "bots/list", {})).map((bot) => bot.name);
+  expect(all.filter((name) => name === "Juniper" || name === "Otter")).toHaveLength(4);
 });

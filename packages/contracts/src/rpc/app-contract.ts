@@ -8,11 +8,14 @@ import { artifactsRpc } from "../artifacts/artifacts-rpc.js";
 import { billingRpc } from "../billing/billing-rpc.js";
 import { botsRpc } from "../bots/bots-rpc.js";
 import { serverRpc } from "../clients/server-rpc.js";
+import { browserSyncRpc } from "../computers/browser-sync-rpc.js";
 import { computersRpc } from "../computers/computers-rpc.js";
+import { devicesRpc } from "../devices/devices-rpc.js";
 import { integrationsRpc } from "../integrations/integrations-rpc.js";
 import { meetingCalendarRpc } from "../meetings/calendar.js";
 import { meetingsRpc } from "../meetings/meetings.js";
 import { modelsRpc } from "../models/models-rpc.js";
+import { phoneCallsRpc } from "../phone-calls/phone-calls.js";
 import { routinesRpc } from "../routines/routines-rpc.js";
 import { runsRpc } from "../runs/runs-rpc.js";
 import { skillsRpc } from "../skills/skills-rpc.js";
@@ -24,12 +27,15 @@ export const appContract = {
   ...billingRpc,
   ...spacesRpc,
   ...serverRpc,
+  ...browserSyncRpc,
   ...computersRpc,
+  ...devicesRpc,
   ...modelsRpc,
   ...botsRpc,
   ...threadsRpc,
   ...meetingsRpc,
   ...meetingCalendarRpc,
+  ...phoneCallsRpc,
   ...routinesRpc,
   ...artifactsRpc,
   ...skillsRpc,

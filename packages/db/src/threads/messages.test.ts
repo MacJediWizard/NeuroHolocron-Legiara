@@ -21,12 +21,47 @@ function transaction() {
 
 /** The statement that marked the chat unread for the Space's members, if any. */
 function unreadFanOut(tx: ReturnType<typeof transaction>) {
-  return tx.$executeRaw.mock.calls.find(([sql]) =>
-    (sql as TemplateStringsArray).join("?").includes("INSERT INTO thread_reads"),
-  );
+  return tx.$executeRaw.mock.calls.find(([sql]) => sql.text.includes("INSERT INTO thread_reads"));
+}
+
+/** The statement that moved the writer's own read position, if any. */
+function authorRead(tx: ReturnType<typeof transaction>) {
+  return tx.$executeRaw.mock.calls.find(([sql]) => sql.text.includes("UPDATE thread_reads"));
 }
 
 describe("createThreadMessageInTransaction", () => {
+  it("marks the chat read for the person who wrote in it, up to their message", async () => {
+    const tx = transaction();
+    tx.thread.update.mockResolvedValue({ nextMessageSeq: 23, spaceId: "space-1" });
+    await createThreadMessageInTransaction(tx as unknown as Prisma.TransactionClient, {
+      threadId: "thread-1",
+      role: "user",
+      blocks: [{ kind: "text", text: "Thanks, that works" }],
+      authorUserId: "user-a",
+    });
+    const values = authorRead(tx)?.[0].values.slice(0, 3);
+    expect(values).toEqual([22, "thread-1", "user-a"]);
+    expect(unreadFanOut(tx)).toBe(authorRead(tx));
+    // Read, enter and restore the transaction scope once for both writes.
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
+
+    const bot = transaction();
+    await createThreadMessageInTransaction(bot as unknown as Prisma.TransactionClient, {
+      threadId: "thread-1",
+      role: "bot",
+      blocks: [{ kind: "text", text: "Done" }],
+    });
+    expect(authorRead(bot)).toBeUndefined();
+
+    const anonymous = transaction();
+    await createThreadMessageInTransaction(anonymous as unknown as Prisma.TransactionClient, {
+      threadId: "thread-1",
+      role: "user",
+      blocks: [{ kind: "text", text: "From a webhook" }],
+    });
+    expect(authorRead(anonymous)).toBeUndefined();
+  });
+
   it("allows an automated bot message to opt out of unread without changing the default", async () => {
     const silent = transaction();
     await createThreadMessageInTransaction(silent as unknown as Prisma.TransactionClient, {
@@ -54,8 +89,8 @@ describe("createThreadMessageInTransaction", () => {
       blocks: [{ kind: "text", text: "Saturday works" }],
       authorUserId: "user-a",
     });
-    const [, ...values] = unreadFanOut(tx) ?? [];
-    expect(values).toEqual(["thread-1", -1, "space-1", "user-a"]);
+    const values = unreadFanOut(tx)?.[0].values.slice(-5);
+    expect(values).toEqual(["thread-1", -1, "thread-1", "space-1", "user-a"]);
 
     const anonymous = transaction();
     await createThreadMessageInTransaction(anonymous as unknown as Prisma.TransactionClient, {
@@ -340,5 +375,27 @@ describe("loadRunHistoryMessages", () => {
     expect(findMany.mock.calls[0]?.[0]?.select).toHaveProperty("toolHistory", true);
     expect(runFindMany).toHaveBeenCalledOnce();
     expect(loaded[0]?.toolHistory).toBeNull();
+  });
+
+  it("filters messages after afterSeq when provided", async () => {
+    const findMany = vi.fn().mockResolvedValue([]);
+    const prisma = {
+      message: { findMany },
+      run: { findMany: vi.fn() },
+    } as unknown as PrismaClient;
+
+    await loadRunHistoryMessages(
+      prisma,
+      { id: "run-2", threadId: "t-1", botId: "bot-1", userId: "user-1" },
+      200,
+      undefined,
+      undefined,
+      { afterSeq: 149, throughSeq: 200 },
+    );
+
+    expect(findMany.mock.calls[0]?.[0]?.where).toMatchObject({
+      threadId: "t-1",
+      seq: { gt: 149, lte: 200 },
+    });
   });
 });

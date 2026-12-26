@@ -1,12 +1,26 @@
-import { lstatSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { hostCredentialSource, resolveDeploymentModel } from "../../../models/deployment-model.js";
 import { antigravityAgent } from "./antigravity-agent.js";
 import { ANTIGRAVITY_CLI_PROVIDER_ID } from "./provider-id.js";
 
 let operatorHome: string | undefined;
+
+function useTestHome(): string {
+  operatorHome = mkdtempSync(join(tmpdir(), "rakazo-antigravity-test-"));
+  vi.stubEnv(process.platform === "win32" ? "USERPROFILE" : "HOME", operatorHome);
+  return operatorHome;
+}
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -15,7 +29,7 @@ afterEach(() => {
 });
 
 describe("antigravityAgent", () => {
-  it("turns off every built-in tool and adds Legiara's instructions to each session", () => {
+  it("adds Legiara's instructions to each session", () => {
     expect(
       antigravityAgent.sessionMeta?.({ instructions: "You are Pip.", toolServer: "rakazo" }),
     ).toEqual({
@@ -31,34 +45,75 @@ describe("antigravityAgent", () => {
     });
   });
 
-  it("starts the CLI with a home of its own that links only the operator's sign-in", async () => {
-    operatorHome = mkdtempSync(join(tmpdir(), "rakazo-antigravity-test-"));
-    // The CLI's home lives in the temp folder; this test gets one of its own.
-    vi.stubEnv("TMPDIR", operatorHome);
-    vi.stubEnv("HOME", operatorHome);
+  it("recognizes a call to Legiara's tools with or without the CLI's mcp_ prefix", () => {
+    const reported = (title: string) =>
+      antigravityAgent.reportedToolName?.({ sessionUpdate: "tool_call", title });
+    const askUser = antigravityAgent.toolCallName("rakazo", "ask_user");
+
+    expect(reported("mcp_rakazo_ask_user")).toBe(askUser);
+    expect(reported("rakazo_ask_user")).toBe(askUser);
+    // The CLI's own tools keep their names, so the runtime still refuses them.
+    expect(reported("run_command")).toBe("run_command");
+  });
+
+  it("starts a workspace agent with no built-in tools and a separate profile", async () => {
+    const operatorHome = useTestHome();
     const env = { PATH: "/usr/bin", HOME: operatorHome };
 
+    const cwd = join(operatorHome, "workspace");
     const launch = await antigravityAgent.launch({
+      cwd,
       files: operatorHome,
       instructions: "You are Pip.",
       toolServer: "rakazo",
       env,
     });
-    // A sign-in the CLI wrote over a link is replaced by the link again on the next turn.
-    const own = join(launch.env.GEMINI_HOME!, "antigravity-acp");
-    rmSync(join(own, "acp_token.json"));
-    writeFileSync(join(own, "acp_token.json"), "{}");
-    await antigravityAgent.launch({ files: operatorHome, instructions: "", toolServer: "", env });
+    const profile = join(operatorHome, ".rakazo-antigravity");
+    const cliBinDir = join(operatorHome, ".antigravity", "antigravity", "bin");
+    expect(launch).toEqual({
+      args: ["acp", "--gemini-dir", profile, "--process-per-session", "--agent", "rakazo"],
+      env: { PATH: `/usr/bin${delimiter}${cliBinDir}`, HOME: operatorHome },
+    });
+    const agent = join(cwd, ".agents", "agents", "rakazo.md");
+    expect(readFileSync(agent, "utf8")).toContain("tools: []");
+    expect(readdirSync(profile)).toEqual([]);
+  });
 
-    expect(launch.args).toEqual(["acp"]);
-    const home = launch.env.GEMINI_HOME!;
-    expect(home.startsWith(operatorHome)).toBe(true);
-    expect(home).not.toBe(join(operatorHome, ".gemini"));
-    for (const name of ["acp_token.json", "acp_business_token.json", "settings.json"]) {
-      const link = join(home, "antigravity-acp", name);
-      expect(lstatSync(link).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(link).endsWith(join(".gemini", "antigravity-acp", name))).toBe(true);
-    }
+  it.skipIf(process.platform === "win32")(
+    "refuses a profile accessible to other users",
+    async () => {
+      const home = useTestHome();
+      const profile = join(home, ".rakazo-antigravity");
+      mkdirSync(profile);
+      chmodSync(profile, 0o755);
+
+      await expect(
+        antigravityAgent.launch({
+          cwd: home,
+          files: home,
+          instructions: "",
+          toolServer: "",
+          env: {},
+        }),
+      ).rejects.toThrow("private directory before using Antigravity");
+    },
+  );
+
+  it("refuses a profile that redirects to another directory", async () => {
+    const home = useTestHome();
+    const target = join(home, "another-profile");
+    mkdirSync(target, { mode: 0o700 });
+    symlinkSync(target, join(home, ".rakazo-antigravity"), "junction");
+
+    await expect(
+      antigravityAgent.launch({
+        cwd: home,
+        files: home,
+        instructions: "",
+        toolServer: "",
+        env: {},
+      }),
+    ).rejects.toThrow("private directory before using Antigravity");
   });
 
   it("is a deployment model the operator configures with the CLI's own sign-in", () => {

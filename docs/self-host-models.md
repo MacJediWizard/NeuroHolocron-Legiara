@@ -15,6 +15,7 @@ picks the provider and `PI_DEFAULT_MODEL` the model:
 | `openrouter` (default) | `OPENROUTER_API_KEY` | `anthropic/claude-haiku-5.5` |
 | `anthropic`            | `ANTHROPIC_API_KEY`  | `claude-sonnet-5`            |
 | `deepseek`             | `DEEPSEEK_API_KEY`   | `deepseek-flash`             |
+| `digitalocean`         | `DIGITALOCEAN_TOKEN` | `kimi-k2.6`                  |
 
 Pick a vision-capable model so screenshot computer tools stay available.
 
@@ -37,9 +38,12 @@ the API and worker, for models that have no stored credential.
 
 ### Default for everyone
 
-Admins (`RAKAZO_ADMIN_EMAILS`) can set the deployment model in **Settings → Models → Default for
-everyone** instead: choose a provider that connects with an API key, paste the key and pick the
-model. It replaces `PI_DEFAULT_PROVIDER` and `PI_DEFAULT_MODEL` for everyone without a model of
+[Server admins](./self-host-accounts.md#server-admin-setup) can set the deployment model in **Settings → General → Open admin → Server defaults**. Choose a provider, paste the key and pick the model.
+For **OpenAI-compatible**, enter the server URL, the exact model ID and an optional API key.
+The [same endpoint restrictions](#openai-compatible-connections) apply as for personal connections.
+Changing the server URL discards the saved key. Enter a new one if the new server needs it.
+
+The saved choice replaces `PI_DEFAULT_PROVIDER` and `PI_DEFAULT_MODEL` for everyone without a model of
 their own, from their next run and without a restart; **Default** goes back to the environment's.
 The key is stored encrypted, is never shown again, and is redacted from run output like the
 environment's. Each change is recorded in the security audit log.
@@ -52,6 +56,14 @@ deployment's approval checker, keep using the environment's keys. Messaging apps
 are turned on at startup only when the environment configures a model.
 
 `RAKAZO_LIVE_MODEL_CATALOG=off` (or `false`, `0`, `no`) disables provider and Codex live catalog probing; the default is on, and an unrecognized value stops the API at startup.
+
+### DigitalOcean models
+
+DigitalOcean serverless inference runs models from several makers through one DigitalOcean API
+token. With `PI_DEFAULT_PROVIDER=digitalocean`, the deployment model uses `DIGITALOCEAN_TOKEN`, the
+same token as [DigitalOcean computers](./self-host-sandbox-providers.md#digitalocean-computers)
+and Action Gateway. People can also connect DigitalOcean in **Settings → Models** with their own
+token, and the model list comes from their account.
 
 ## Approvals
 
@@ -102,6 +114,16 @@ RAKAZO_LOCAL_TOKENS_PER_MINUTE=200000
 RAKAZO_LOCAL_PROMPT_CACHE=off
 ```
 
+To show friendly names in model pickers and role settings, replace the comma-separated list
+with a single-quoted JSON array. Keep every model in the same order. Omit `name` to show its ID.
+
+```env
+RAKAZO_LOCAL_MODELS='[{"id":"qwen3:4b","name":"Qwen 3 4B"},{"id":"llama3.1:8b"},{"id":"qwen3-vl","name":"Qwen 3 Vision"}]'
+```
+
+Use the original IDs in all other settings. Restart the API and worker together after changing
+the list. Older versions require the comma-separated list, so restore it before rolling back.
+
 Set `RAKAZO_LOCAL_MODELS_API_KEY` when the server requires a key, such as LiteLLM, vLLM started
 with `--api-key`, or a company gateway. Every request to `RAKAZO_LOCAL_MODELS_URL` then sends it as
 `Authorization: Bearer`; unset, requests carry the placeholder `local`. Like the other deployment
@@ -145,6 +167,61 @@ bots run, or firewall / block that path. Linux does not get `host.docker.interna
 way by default.
 Only configure an endpoint you control: prompts, attachments, and tool results sent to that model
 leave Legiara through this URL. Leave `RAKAZO_LOCAL_MODELS` blank to disable the provider.
+
+## Optional memory embeddings
+
+Memory uses keyword search by default. To add semantic matches to the same
+`recall_memory` tool, set both `RAKAZO_EMBEDDING_MODEL` and
+`RAKAZO_EMBEDDING_BASE_URL` on the API and workers. Set
+`RAKAZO_EMBEDDING_API_KEY` when the endpoint requires bearer authentication.
+Embedding credentials are independent of chat credentials. The same OpenAI-compatible
+endpoint policy applies, including `RAKAZO_OPENAI_COMPAT_ALLOW_PUBLIC`.
+
+The endpoint receives search queries and current notes the caller can read, including
+private member notes and notes unrelated to the question. Known secrets are redacted
+first. Choose a trusted endpoint and review its retention settings before enabling it.
+Use HTTPS for hosted services. For example, to use a hosted embedding API, supply
+the corresponding key through your deployment's secret store and set
+
+```dotenv
+RAKAZO_EMBEDDING_MODEL=text-embedding-3-large
+RAKAZO_EMBEDDING_BASE_URL=https://api.openai.com/v1
+```
+
+For OpenRouter, set `RAKAZO_EMBEDDING_API_KEY` to an OpenRouter key and use
+the provider-qualified model ID. Review which upstream providers the key allows.
+
+```dotenv
+RAKAZO_EMBEDDING_MODEL=openai/text-embedding-3-large
+RAKAZO_EMBEDDING_BASE_URL=https://openrouter.ai/api/v1
+```
+
+Other OpenAI-compatible servers must support `POST /v1/embeddings` with batches of 32
+strings, indexed float vectors and up to 4,096 dimensions. The client sends raw text
+without model-specific retrieval prefixes. Check retrieval quality when switching models.
+
+For the x86-64 Linux images stack, add
+[`docker-compose.embeddings.yml`](../infra/compose/docker-compose.embeddings.yml)
+as an additional Compose file. For example, from `infra/compose` use
+`docker compose -f docker-compose.images.yml -f docker-compose.embeddings.yml up -d`
+with your usual project and environment options. Keep both files on subsequent updates.
+The optional service downloads the pinned multilingual MiniLM weights on first start,
+keeps them in a Docker volume and publishes no host port. Set these values before starting
+the API and worker for a local deployment. Leave the embedding key unset.
+
+```dotenv
+RAKAZO_EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+RAKAZO_EMBEDDING_BASE_URL=http://memory-embeddings:80/v1
+# Append this name to any existing list of private model hosts.
+RAKAZO_OPENAI_COMPAT_PRIVATE_HOSTS=memory-embeddings
+```
+
+The first search embeds current notes in batches. Each process reuses vectors for unchanged
+notes in the same Space, bot and user context. A restart or eviction requires re-embedding.
+Queries are embedded on demand. The server falls back to keyword search on errors, after
+three seconds or above 2,048 note lines. Only the first 500 characters of each line go to
+the embedding server. The model may truncate further. To disable this, unset the embedding
+settings and restart the API and workers.
 
 ## Claude Code CLI
 
@@ -250,12 +327,34 @@ system prompt rather than replacing it. Legiara never reads or refreshes your Go
 
 What it needs:
 
-- The API and worker running from a source checkout on your own computer, as the same OS user as
-  the CLI. As with OpenCode, this is only for your own machine.
-- `agy` on that user's `PATH`, signed in once in a terminal as that user with `agy acp --login`.
-  Legiara finds that sign-in in the default `~/.gemini`, so leave `GEMINI_HOME` unset when you sign
-  in.
+- The API and worker running directly on your own computer as the same OS user as the CLI — either
+  the desktop app's native **This computer** stack on Apple Silicon macOS or a source checkout. As
+  with OpenCode, this is only for your own machine: hosted Legiara, multi-account servers, and
+  Docker-based stacks do not include or offer it.
+- A current `agy` on that user's `PATH` (including `~/.local/bin`, `~/.antigravity/antigravity/bin`,
+  `/opt/homebrew/bin`, or `/usr/local/bin`). Its `agy acp --help` must list `--gemini-dir` and
+  `--process-per-session`.
 - One account on the server, as with the other CLI routes.
+
+Sign in as the user that runs Legiara. If you previously signed in to the default Antigravity
+profile for Legiara, run this once for the new profile. If `.rakazo-antigravity` already exists,
+check that it is a private directory owned by that user before signing in. Use mode `700` on
+macOS and Linux and replace any symlink with a directory. On macOS or Linux, run:
+
+```sh
+mkdir -p -m 700 "$HOME/.rakazo-antigravity"
+agy acp --gemini-dir "$HOME/.rakazo-antigravity" --login
+```
+
+On Windows, run the same `agy` command in PowerShell. Legiara starts the CLI with this profile
+and lets the CLI manage its own sign-in, settings and sessions. The profile keeps your everyday
+Antigravity hooks, MCP servers and skills separate from the bots.
+
+Once signed in, open **Settings → Models**, choose **Add provider → Gemini (Antigravity CLI)**,
+pick a model from the list the CLI offers, and choose **Connect**. Legiara verifies the CLI and
+lists its models without sending a prompt or enabling any CLI tools.
+
+For a source-checkout deployment default, you can also configure it in `.env`:
 
 ```env
 PI_DEFAULT_PROVIDER=antigravity-cli
@@ -263,15 +362,59 @@ PI_DEFAULT_CREDENTIALS=host
 PI_DEFAULT_MODEL=<a model the CLI offers>
 ```
 
-The CLI runs with a home folder of Legiara's own in place of `~/.gemini`, linked only to the files
-it keeps its sign-in in, so your Antigravity hooks, MCP servers, skills and other settings stay out
-of the bot's turns. A sign-in the CLI saves there when it refreshes is replaced by the link again
-before the next turn, so signing out or switching accounts with `agy` reaches your bots.
-
 If the model id is not one the CLI offers, the run's error lists the ones it does. Bots on
 Antigravity can use their computer's screen and see the images people send, as on OpenCode. Usage
 counts against your Google plan, and Legiara shows no cost for these runs. Your use is covered by
 [Google's Antigravity terms](https://antigravity.google/terms).
+
+## Kimi Code CLI
+
+A server that only you use can run its bots through Moonshot AI's official Kimi Code CLI (`kimi`),
+so a Kimi Code membership, or any provider you add to Kimi Code, works for your bots. For each turn
+Legiara starts `kimi acp` on the server and talks to it over the Agent Client Protocol, as described
+for [OpenCode](#opencode-cli). Kimi Code gets the bot's instructions as its whole system prompt
+and only Legiara's tools: its own tools, MCP servers and skills are off, and a turn in which it
+tries to use one is stopped. Legiara never reads or refreshes your Kimi sign-in.
+
+What it needs:
+
+- The API and worker running from a source checkout on your own computer, as the same OS user as
+  the CLI. As with OpenCode, this is only for your own machine.
+- Kimi Code on that user's `PATH`.
+- One account on the server, as with the other CLI routes.
+
+Legiara runs Kimi Code with its own profile, `.rakazo-kimi-code` in that user's home, so your
+everyday Kimi Code settings stay out of the bots. Sign in to it once as that user. If
+`.rakazo-kimi-code` already exists, check that it is a private directory owned by that user before
+signing in: use mode `700` on macOS and Linux and replace any symlink with a directory. On macOS or
+Linux, run:
+
+```sh
+mkdir -p -m 700 "$HOME/.rakazo-kimi-code"
+KIMI_CODE_HOME="$HOME/.rakazo-kimi-code" kimi login
+```
+
+On Windows, in PowerShell:
+
+```powershell
+$env:KIMI_CODE_HOME = "$HOME\.rakazo-kimi-code"; kimi login
+```
+
+To use an API key instead, add a provider and model to `.rakazo-kimi-code/config.toml` as
+[Kimi Code's provider docs](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/providers.html)
+describe, with the key written in the file: the CLI gets no environment variables from Legiara.
+
+```env
+PI_DEFAULT_PROVIDER=kimi-code-cli
+PI_DEFAULT_CREDENTIALS=host
+PI_DEFAULT_MODEL=<a model alias from the profile, such as kimi-code/k3>
+```
+
+Each turn takes only the profile's model settings (its providers, models and thinking), so hooks
+and other settings in the profile do not run in a bot's turn, and the chat continues Kimi Code's session from its previous turn. If the model id is not one the profile
+defines, the run's error lists the ones it does. Bots on Kimi Code can use their computer's screen
+and see the images people send when the model takes images. Usage counts against your Kimi plan or
+provider, and Legiara shows no cost for these runs. Your use is covered by Kimi's own terms.
 
 ## Ollama Cloud
 
@@ -282,6 +425,13 @@ In **Settings → Models**, choose **Ollama Cloud**, paste an API key from ollam
 Each user can also connect their own OpenAI-compatible endpoint from **Connect a model** /
 **Settings → Models** on web and mobile. Choose **OpenAI-compatible**, enter the server base URL
 (for example `http://127.0.0.1:8000/v1`), the exact model id, and an optional API key.
+A remote gateway that serves the OpenAI API connects the same way:
+
+- **Server URL**: the gateway's API root, for example `https://gateway.example.com/v1`.
+- **API key**: the key the gateway issued.
+- **Model**: pick from the list the gateway returns, or choose **Other model…** and enter the
+  exact model id from the gateway's catalog.
+
 Add optional request headers under **Advanced**; values are stored encrypted, and only their names
 are shown afterwards.
 Public hosts and ordinary hostnames need HTTPS when they receive an API key or custom headers,
@@ -342,6 +492,14 @@ support. Existing token limits still apply; effort is not a separate reasoning-t
 
 ## Prompt cache capabilities
 
+For an OpenAI-compatible gateway that routes by session, enable **Advanced → Send a stable
+session ID per chat** on the connection, or pass `cacheCapabilities: { scope: "connection",
+sessionAffinity: true }` to `models/connect`. This is off by default. Legiara sends an opaque
+`X-Session-ID` with model requests and gives Pi the same ID for its cache keys. It stays
+stable across turns and history compaction, and varies by user, space, bot, chat, connection
+and server URL. A custom header of the same name takes precedence. The gateway decides
+whether to reuse an upstream account or cached tokens.
+
 The model connection API accepts `cacheCapabilities`, including `scope`,
 `retentionMs`, `minimumTokens`, and `retentionMode`. Declare a positive
 `retentionMs` only when the endpoint supports prefix reuse for that window.
@@ -354,6 +512,15 @@ retrieval policy, whose kept history starts at the same message for several exch
 instead of moving with each one, so the cached prefix holds. An explicit executor context strategy still takes precedence.
 Callers without usable history-retrieval tools keep fitting original history
 under the model's context budget instead of replacing it with snapshots.
+
+When a connection omits `retentionMs`, the runtime can still try to reuse a
+verified prefix after the endpoint reports cache activity. It estimates 60 minutes
+for direct DeepSeek and 10 minutes for standard OpenAI. On OpenRouter and
+Concentrate, recognized DeepSeek routes get 30 minutes and GPT routes get 10.
+Other automatic routes fall back to five minutes. After five minutes the runtime
+limits extra history in case the provider has evicted the prefix. Protocols with
+explicit cache controls use their own timing. These estimates do not request
+longer cache writes or change the provider's prices.
 
 Cache warmth is advisory. Changing instructions or tools, context pressure,
 worker eviction, or a process restart can require fresh prompt processing.
@@ -386,6 +553,17 @@ free. A call that may have run without an answer keeps its hold for the credit
 reconciler to flag. Every call appears in Usage under the `services` provider.
 
 ## Image and video generation
+
+To use your own OpenAI-compatible server, open **Settings → Models → More models →
+Image model**. Choose **Enter image model ID…** under the connection, enter the exact
+image alias and save. This can be a model the server omits from its chat catalog.
+Adding a chat connection alone never routes pictures to it.
+
+The server must support `POST /images/generations` and, for editing, JSON requests to
+`POST /images/edits` with image data URLs. These requests use the connection's current
+server URL, key and custom headers. Linked output images are downloaded separately
+without those credentials. Choosing a model that can read images in chat does not
+give it image generation support.
 
 Bot media tools are disabled by default. Configure the worker (and API for inline
 execution) with a provider and its generic HTTP connection:
@@ -435,8 +613,8 @@ posts the finished video to the chat that asked for it, once; the bot then gets 
 turn to follow up. A video that fails, or is still unfinished after an hour, is
 marked failed and the bot gets a turn to say so. The bot can also call the tool
 again with `jobId` to check progress. Use the existing per-bot tool switches and action approval rules to
-control access. Both tools require approval by default. Ticket board runs keep
-these chat-only media tools unavailable so ticket work stays on the board.
+control access. Both tools require approval by default. Task runs keep
+these chat-only media tools unavailable so task work stays in Tasks.
 
 Each run allows at most two submissions (including failures). Submissions are
 never retried automatically: a lost response can mean the provider accepted and
@@ -466,11 +644,31 @@ Off by default. Set `VOICE_SUMMARY_MIN_CHARS` (for example `600`) to have a voic
 `s2.1-pro`), and `FISH_ASR_MODEL` the transcription model (default `transcribe-1-pro`). Set them on
 the API and worker.
 
-### Calls
+### Live voice chat and calls
 
-Bots can call a user in the app, and users can hold to talk, when `PHONE_CALLS_ENABLED=true` is set on
-the API and worker. `PHONE_CALL_COOLDOWN_MINUTES` (default `2`) is the minimum time between a bot's
-calls to the same person, and `PHONE_CALL_RING_SECONDS` (default `45`) how long an unanswered call
-rings.
+In-app live voice chat, bot calls, and hold-to-talk are enabled by default (`PHONE_CALLS_ENABLED=true`).
+Set `PHONE_CALLS_ENABLED=false` on both the API and worker to turn them off. `PHONE_CALL_COOLDOWN_MINUTES`
+(default `2`) is the minimum time between a bot's calls to the same person, and `PHONE_CALL_RING_SECONDS`
+(default `45`) is how long an unanswered call rings.
 
-For native mobile ringing and optional APNs VoIP configuration, see [Mobile incoming calls](./self-host-clients.md#mobile-incoming-calls).
+When a user connects **OpenAI**, **Google Gemini**, or **xAI** in **Settings → Voice** (either with an
+API key or by reusing their existing connection from **Settings → Models**), web and desktop calls
+stream bidirectional audio over `/api/voice/live` using that provider's realtime speech-to-speech API,
+with automatic tool handoff back to the bot when actions or lookups are needed. Other voice providers
+and mobile calls use turn-based speech recognition and text-to-speech.
+
+- To supply a shared server-wide default voice provider for users without their own key, see
+  [Deployment speech](./deployment-voice.md) (`DEPLOYMENT_VOICE`).
+- To point **Settings → Voice → Self-hosted** at a local Kokoro or Whisper server on loopback, LAN, or
+  the Docker network, set `MCP_ALLOW_PRIVATE_ENDPOINT=true` on the API and worker.
+- For outbound PSTN phone calls to businesses via Twilio (`TELEPHONY_PROVIDER=twilio`), see
+  [Phone calls](./self-host-phone-calls.md).
+- For native mobile ringing and optional APNs VoIP configuration, see
+  [Mobile incoming calls](./self-host-clients.md#mobile-incoming-calls).
+
+## Restrict personal model connections
+
+Under **Settings → Organization → Policies**, turn off **Allow personal model connections**
+to keep personal keys out of this organization's spaces. Configure an organization or deployment
+model first. Personal connections remain saved for other organizations. This setting governs
+Legiara model connections. Use network controls separately to restrict other outbound traffic.

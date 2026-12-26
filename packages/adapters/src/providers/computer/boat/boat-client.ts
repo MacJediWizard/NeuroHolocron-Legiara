@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type { BoatApi } from "@boatdev/sdk";
-import { SandboxRateLimitError } from "@rakazo/adapter-kit";
-import { abortableDelay, deadlineSignal } from "@rakazo/core";
+import { SandboxRateLimitError, SandboxUnresponsiveError } from "@rakazo/adapter-kit";
+import { abortableDelay, deadlineSignal, retry, withAbort } from "@rakazo/core";
 import { getLogger } from "@rakazo/logging";
 import { sandboxNotFoundError } from "../../../computers/sandbox/sandbox-errors.js";
-import { withAbort } from "../../../web/web-ssrf.js";
+import { createPublicOnlyFetch } from "../../../web/web-ssrf.js";
 import type { BoatSecret } from "./boat-errors.js";
 import {
   BoatApiError,
@@ -39,10 +40,12 @@ const BOAT_API_METHODS = [
   "create",
   "createDownloadUrl",
   "createUploadUrl",
+  "deleteSavedSnapshot",
   "get",
   "getLatestSandboxSnapshot",
   "getSavedSnapshot",
   "getSnapshotFileRaw",
+  "getSnapshotTree",
   "getStop",
   "hostPort",
   "recover",
@@ -62,8 +65,15 @@ export type BoatSandboxSdk = Pick<BoatApi, (typeof BOAT_API_METHODS)[number]> & 
 /** A deployment's API key, or an account's signed-in token, which changes as it is refreshed. */
 export type BoatKey = string | (() => Promise<string>);
 
+/** Shared by every saved connection, so accounts do not each hold a connection pool. */
+let publicOnlyFetch: typeof fetch | undefined;
+const sharedPublicOnlyFetch = () => {
+  publicOnlyFetch ??= createPublicOnlyFetch();
+  return publicOnlyFetch;
+};
+
 export function createBoatClient(
-  config: { apiKey: BoatKey; apiUrl?: string },
+  config: { apiKey: BoatKey; apiUrl?: string; publicUrlsOnly?: boolean },
   api?: BoatSandboxSdk,
 ): BoatSandboxSdk {
   const gate = new BoatRequestGate();
@@ -76,11 +86,13 @@ export function createBoatClient(
     if (!sent.includes(current)) sent = [current, ...sent].slice(0, 3);
     return current;
   };
-  return boatClient(
-    api ?? createBoatSdk({ ...config, token, secret: () => sent }, gate),
-    () => sent,
-    gate,
-  );
+  const sdk = () => {
+    const fetchApi: typeof fetch = config.publicUrlsOnly
+      ? sharedPublicOnlyFetch()
+      : (input, init) => fetch(input, init);
+    return createBoatSdk({ apiUrl: config.apiUrl, fetchApi, token, secret: () => sent }, gate);
+  };
+  return boatClient(api ?? sdk(), () => sent, gate);
 }
 
 /** Boat deletes a stopped sandbox's data after 14 days but keeps the record; it cannot resume. */
@@ -166,19 +178,42 @@ function boatClient(
         throw error;
       }
     };
+  const sendCreate = boatCall(api.create.bind(api));
+  const create: BoatSandboxSdk["create"] = async (request = {}, init) => {
+    // The SDK can decode a successful response without a sandbox. Boat may already
+    // have allocated it, so replay only this request with the original key.
+    const keyed = { ...request, idempotencyKey: request.idempotencyKey ?? randomUUID() };
+    const incomplete = new SandboxUnresponsiveError("Boat returned no sandbox ID on create");
+    return retry(
+      async () => {
+        const result = await sendCreate(keyed, init);
+        const id = result?.sandbox?.id;
+        if (typeof id !== "string" || !id.trim()) throw incomplete;
+        return result;
+      },
+      {
+        attempts: 2,
+        signal: callerSignal(init),
+        retryable: (error) => error === incomplete,
+        onRetry: () => getLogger().warn("sandbox.create_incomplete", { provider: "boat" }),
+      },
+    );
+  };
   // Reads, URL grants, TTL updates, and whole-file writes are safe to send twice.
   return {
     artifactRaw: sandboxCall(api.artifactRaw.bind(api), true),
     attachCommandRaw: sandboxCall(api.attachCommandRaw.bind(api), true),
     command: sandboxCall(api.command.bind(api)),
     commandStatus: sandboxCall(api.commandStatus.bind(api), true),
-    create: startCall("create", boatCall(api.create.bind(api))),
+    create: startCall("create", create),
     createDownloadUrl: sandboxCall(api.createDownloadUrl.bind(api), true),
     createUploadUrl: sandboxCall(api.createUploadUrl.bind(api), true),
+    deleteSavedSnapshot: boatCall(api.deleteSavedSnapshot.bind(api)),
     get: sandboxCall(api.get.bind(api), true, BOAT_GET_TIMEOUT_MS),
     getLatestSandboxSnapshot: boatCall(api.getLatestSandboxSnapshot.bind(api), true),
     getSavedSnapshot: boatCall(api.getSavedSnapshot.bind(api), true),
     getSnapshotFileRaw: boatCall(api.getSnapshotFileRaw.bind(api), true),
+    getSnapshotTree: boatCall(api.getSnapshotTree.bind(api), true),
     getStop: boatCall(api.getStop.bind(api), true),
     hostPort: sandboxCall(api.hostPort.bind(api), true),
     recover: startCall("recover", sandboxCall(api.recover.bind(api))),
@@ -192,24 +227,31 @@ function boatClient(
 }
 
 function createBoatSdk(
-  config: { token: () => Promise<string>; secret: () => string[]; apiUrl?: string },
+  config: {
+    token: () => Promise<string>;
+    secret: () => string[];
+    apiUrl?: string;
+    fetchApi: typeof fetch;
+  },
   gate: BoatRequestGate,
 ): BoatSandboxSdk {
+  const { fetchApi } = config;
   const apiUrl = (config.apiUrl ?? BOAT_API_BASE).replace(/\/$/, "");
   // The SDK loads on the first call, so a process without Boat configured never loads it.
-  let api: Promise<BoatApi> | undefined;
-  const loadApi = () =>
-    (api ??= boatSdk().then(
-      ({ BoatApi, Configuration }) =>
-        new BoatApi(
-          new Configuration({
-            basePath: apiUrl,
-            accessToken: config.token,
-            // The SDK defaults to its own HTTP/2 client; keep requests on the runtime fetch.
-            fetchApi: (input, init) => fetch(input, init),
-          }),
-        ),
-    ));
+  let api: BoatApi | undefined;
+  const loadApi = async () => {
+    if (api) return api;
+    const { BoatApi, Configuration } = await boatSdk();
+    api ??= new BoatApi(
+      new Configuration({
+        basePath: apiUrl,
+        accessToken: config.token,
+        // The SDK defaults to its own HTTP/2 client; keep requests on the runtime fetch.
+        fetchApi: (input, init) => fetchApi(input, init),
+      }),
+    );
+    return api;
+  };
   const methods = Object.fromEntries(
     BOAT_API_METHODS.map((name) => [
       name,
@@ -226,7 +268,7 @@ function createBoatSdk(
       try {
         const headers = { Authorization: `Bearer ${await config.token()}` };
         await withAbort(gate.wait(signal), signal);
-        const response = await fetch(url, {
+        const response = await fetchApi(url, {
           method: "DELETE",
           headers: {
             ...headers,
@@ -240,7 +282,7 @@ function createBoatSdk(
         }
         for (let pause = 500; !signal.aborted; pause = nextPoll(pause)) {
           await withAbort(gate.wait(signal), signal);
-          const status = await fetch(url, { headers, signal });
+          const status = await fetchApi(url, { headers, signal });
           if (status.status === 404) return;
           if (!status.ok) {
             throw await boatResponseError(status, config.secret, signal);

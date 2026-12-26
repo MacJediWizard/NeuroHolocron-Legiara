@@ -33,6 +33,26 @@ describe("rosterChangeFor", () => {
     expect(rosterChangeFor(["threads", "markRead"], actor, { botId: "bot-1" }, undefined)).toEqual({
       userIds: ["user-1"],
     });
+    // A bot's notify switch alone is the member's own mute; any other change is the Space's.
+    expect(
+      rosterChangeFor(
+        ["bots", "update"],
+        actor,
+        { botId: "bot-1", notifyOnFinish: false },
+        undefined,
+      ),
+    ).toEqual({ userIds: ["user-1"] });
+    expect(
+      rosterChangeFor(
+        ["bots", "update"],
+        actor,
+        { botId: "bot-1", notifyOnFinish: false, name: "Scout" },
+        undefined,
+      ),
+    ).toEqual({ spaceIds: ["space-1"], userIds: ["user-1"] });
+    expect(rosterChangeFor(["threads", "mute"], actor, { botId: "bot-1" }, undefined)).toEqual({
+      userIds: ["user-1"],
+    });
   });
 
   it("tells a named Space and the people it removes or admits", () => {
@@ -68,7 +88,10 @@ describe("roster change signals", () => {
         update: async () => ({}),
       },
     };
-    const prisma = { $transaction: (run: (client: typeof tx) => unknown) => run(tx) };
+    const prisma = {
+      space: { findUnique: async () => null },
+      $transaction: (run: (client: typeof tx) => unknown) => run(tx),
+    };
     return createRouterClient(
       createRouter({ prisma, events: { publishRosterChange } } as unknown as RouterDeps),
       { context: { actor } },

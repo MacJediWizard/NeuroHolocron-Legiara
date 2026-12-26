@@ -130,8 +130,8 @@ capability config, fixtures, logs, or snapshots; use the encrypted secret store 
 
 ## Contact
 
-| Address                                             | Use for                                               |
-| --------------------------------------------------- | ----------------------------------------------------- |
+| Address                                           | Use for                                               |
+| ------------------------------------------------- | ----------------------------------------------------- |
 | [security@legiara.com](mailto:security@legiara.com) | Vulnerabilities only — see [SECURITY.md](SECURITY.md) |
 | [support@legiara.com](mailto:support@legiara.com)   | User and support questions                            |
-| [hello@legiara.com](mailto:hello@legiara.com)       | Maintainer                                            |
+| [hello@legiara.com](mailto:hello@legiara.com)         | Maintainer                                            |

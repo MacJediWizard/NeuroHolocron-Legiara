@@ -4,6 +4,8 @@ import { getLogger } from "@rakazo/logging";
 import { parseMarkdown } from "chat";
 import { inboundOrigin } from "../ingress/ingress-factory.js";
 import { larkMessaging } from "../providers/messaging/lark/lark-messaging.js";
+import { linqMessaging } from "../providers/messaging/linq/linq-messaging.js";
+import { linqWhatsappMessaging } from "../providers/messaging/linq-whatsapp/linq-whatsapp-messaging.js";
 import { photonMessaging } from "../providers/messaging/photon/photon-messaging.js";
 import { sendblueMessaging } from "../providers/messaging/sendblue/sendblue-messaging.js";
 import { slackMessaging } from "../providers/messaging/slack/slack-messaging.js";
@@ -26,6 +28,8 @@ export const messagingPlatforms = {
   whatsapp: whatsappMessaging,
   telegram: telegramMessaging,
   lark: larkMessaging,
+  linq: linqMessaging,
+  "linq-whatsapp": linqWhatsappMessaging,
   photon: photonMessaging,
 };
 
@@ -74,9 +78,6 @@ function clean(value: string | undefined) {
 }
 
 /**
- * Group conversations stay sendblue-only until channel semantics are mapped
- * for the other platforms.
- *
  * `pollInboundMessages` must be true only in the one process that registers
  * the inbound sink. Telegram's "auto" mode long-polls as soon as anything,
  * including a lazy outbound send, initializes the chat, and a second poller

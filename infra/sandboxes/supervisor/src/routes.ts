@@ -17,7 +17,6 @@ import {
 } from "./computer-locale.js";
 import {
   assertComputerMountSources,
-  assertVolumeSubpathSupport,
   COMPUTER_GID,
   COMPUTER_IMAGE,
   COMPUTER_UID,
@@ -80,6 +79,7 @@ import {
   removeBotNetwork,
   removeUnusedComputerNetwork,
 } from "./networks.js";
+import { pageBrowserRequestSchema, pageBrowserTimeoutMs } from "./page-browser-schema.js";
 import { publishedScreenUrl } from "./readiness.js";
 import { logRequestFailure } from "./request-failures.js";
 import { limitSupervisorRequestBody, supervisorFileWriteSchema } from "./request-limits.js";
@@ -87,6 +87,7 @@ import {
   computerScreenBoots,
   computerScreens,
   ensureManagedScreen,
+  forgetRemovedComputerScreens,
   managedScreen,
   setInteractiveScreen,
   withComputerScreenLock,
@@ -190,10 +191,12 @@ app.post("/computers", async (c) => {
       // do so as the same user, but a root supervisor must never create or chown
       // user-controlled paths at runtime; Compose data-init handles legacy data.
       if (hostUid !== 0) await mkdir(serviceHomePath, { recursive: true });
-      const storage = computerHomeStorage(serviceHomePath, dataDir, runtimeInfo);
-      if (storage.homeVolume) {
-        assertVolumeSubpathSupport((await docker.version()).ApiVersion);
-      }
+      const storage = await computerHomeStorage(
+        serviceHomePath,
+        dataDir,
+        runtimeInfo,
+        async () => (await docker.version()).ApiVersion,
+      );
       const computerUser = runtimeInfo ? COMPUTER_USER : hostComputerUser(hostUid, hostGid);
       const existing = await findBotContainer(body.botId, body.spaceId);
       if (existing) {
@@ -348,22 +351,20 @@ app.post("/computers", async (c) => {
             docker.getContainer(name),
             (id) => docker.getContainer(id).remove({ force: true }),
             (info) => isRakazoContainer(info, body.botId, body.spaceId),
-            (id) => clearComputerScreenRegistry(computerScreens, computerScreenBoots, id),
+            forgetRemovedComputerScreens,
           );
         try {
           if (existing) {
-            await withComputerScreenLock(existing.id, async () => {
-              try {
-                await existing.remove({ force: true });
-              } catch (error) {
-                if (!(await removeNamedComputer())) {
-                  throw new Error("Failed to remove existing computer; name fallback failed", {
-                    cause: error,
-                  });
-                }
+            try {
+              await existing.remove({ force: true });
+            } catch (error) {
+              if (!(await removeNamedComputer())) {
+                throw new Error("Failed to remove existing computer; name fallback failed", {
+                  cause: error,
+                });
               }
-              clearComputerScreenRegistry(computerScreens, computerScreenBoots, existing.id);
-            });
+            }
+            forgetRemovedComputerScreens(existing.id);
           }
           container = await createComputerWithNameRetry(
             () => docker.createContainer(options),
@@ -445,77 +446,72 @@ app.post("/computers/:id/exec", async (c) => {
   }
   const encoder = new TextEncoder();
   let stopKeepAlive = () => {};
-  const stream = new ReadableStream({
-    // A caller that stops reading may leave a stuck command running; its keep-alive ends now.
+  let resumeOutput: (() => void) | undefined;
+  const stream = new ReadableStream<Uint8Array>({
+    pull() {
+      resumeOutput?.();
+    },
+    // Keep draining the command after a disconnect without queueing any more output.
     cancel() {
       stopKeepAlive();
+      resumeOutput?.();
     },
-    async start(controller) {
+    start(controller) {
       let closed = false;
-      const send = (event: {
+      const waitForReader = async () => {
+        while (!closed && (controller.desiredSize ?? 0) <= 0) {
+          await new Promise<void>((resolve) => {
+            resumeOutput = resolve;
+          });
+          resumeOutput = undefined;
+        }
+      };
+      const send = async (event: {
         type: "stdout" | "stderr" | "exit";
         data?: string;
         code?: number;
       }) => {
+        await waitForReader();
         if (closed) return;
-        try {
-          controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
-        } catch {
-          closed = true;
-        }
+        controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+        await waitForReader();
       };
-      // A silent command sends nothing for minutes, and the caller's HTTP client drops a
-      // response that stays quiet for 5 minutes. Readers skip blank lines.
+      // Readers skip blank lines. Skip keep-alives while output is waiting to be read.
       const keepAlive = setInterval(() => {
-        try {
+        if (!closed && (controller.desiredSize ?? 0) > 0) {
           controller.enqueue(encoder.encode("\n"));
-        } catch {
-          stopKeepAlive();
         }
       }, EXEC_KEEP_ALIVE_MS);
       stopKeepAlive = () => {
         closed = true;
         clearInterval(keepAlive);
       };
-      try {
-        let streamedStderr = "";
-        const result = await runContainerCommand(
-          container,
-          body.argv.length ? body.argv : ["/bin/echo", "ready"],
-          {
-            workingDir: body.cwd ?? "/home/rakazo",
-            env: [
-              ...computerCommandEnv(layout),
-              ...Object.entries(body.env ?? {}).map(([k, v]) => `${k}=${v}`),
-            ],
-            timeoutMs,
-            onOutput: (chunk) => {
-              if (!chunk.data) return;
-              if (chunk.stream === "stderr") streamedStderr += chunk.data;
-              send({ type: chunk.stream, data: chunk.data });
-            },
-          },
-        );
-        const timeoutNote = `command timed out after ${timeoutMs} ms\n`;
-        if (result.stderr.startsWith(streamedStderr)) {
-          const extra = result.stderr.slice(streamedStderr.length);
-          if (extra) send({ type: "stderr", data: extra });
-        } else if (result.stderr.endsWith(timeoutNote) && !streamedStderr.endsWith(timeoutNote)) {
-          send({ type: "stderr", data: timeoutNote });
-        }
-        send({ type: "exit", code: result.code });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        send({ type: "stderr", data: message });
-        send({ type: "exit", code: 1 });
-      } finally {
-        stopKeepAlive();
+      // Returning a pending start promise would prevent pull() from running.
+      void (async () => {
         try {
-          controller.close();
-        } catch {
-          // The client already went away.
+          const result = await runContainerCommand(
+            container,
+            body.argv.length ? body.argv : ["/bin/echo", "ready"],
+            {
+              workingDir: body.cwd ?? "/home/rakazo",
+              env: [
+                ...computerCommandEnv(layout),
+                ...Object.entries(body.env ?? {}).map(([k, v]) => `${k}=${v}`),
+              ],
+              timeoutMs,
+              onOutput: (chunk) => send({ type: chunk.stream, data: chunk.data }),
+            },
+          );
+          await send({ type: "exit", code: result.code });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await send({ type: "stderr", data: message });
+          await send({ type: "exit", code: 1 });
+        } finally {
+          if (!closed) controller.close();
+          stopKeepAlive();
         }
-      }
+      })();
     },
   });
   return new Response(stream, {
@@ -528,113 +524,12 @@ app.post("/computers/:id/exec", async (c) => {
   });
 });
 
-// The bot's folder in the computer's home that files its page downloads, and PDFs its tabs show, are saved to.
-const downloadFolder = z.string().min(1).max(1024).optional();
-
 app.post("/computers/:id/browser", async (c) => {
   const headers = identityHeaders(c);
   // Read eagerly so the Node HTTP adapter observes disconnects during screen setup too.
   const signal = c.req.raw.signal;
   signal.throwIfAborted();
-  const parsed = z
-    .discriminatedUnion("command", [
-      z.object({
-        command: z.literal("navigate"),
-        url: z
-          .string()
-          .url()
-          .max(8192)
-          .refine((value) => {
-            if (!URL.canParse(value)) return false;
-            const url = new URL(value);
-            return /^https?:$/.test(url.protocol) && !url.username && !url.password;
-          }),
-        downloads: downloadFolder,
-      }),
-      z.object({
-        command: z.literal("snapshot"),
-        query: z.string().max(200).optional(),
-        downloads: downloadFolder,
-      }),
-      z.object({
-        command: z.literal("purchase_check"),
-        // Only clicks are looked at; `desktop` asks about a click or key on the screen instead.
-        actions: z
-          .array(z.object({ kind: z.string().max(40), ref: z.string().max(200).optional() }))
-          .max(24)
-          .optional(),
-        desktop: z.boolean().optional(),
-        enter: z.boolean().optional(),
-        unplaced: z.boolean().optional(),
-        points: z
-          .array(z.object({ x: z.number().finite(), y: z.number().finite() }))
-          .max(24)
-          .optional(),
-      }),
-      z.object({
-        command: z.literal("act"),
-        downloads: downloadFolder,
-        actions: z
-          .array(
-            z.discriminatedUnion("kind", [
-              z.object({
-                kind: z.literal("click"),
-                ref: z.string().min(1).max(200),
-                // The user approved a purchase click on this site (see rakazo-page-browser).
-                approved: z.boolean().optional(),
-                // Empty for a page without a host (about:blank, data:, file:).
-                site: z.string().max(253).optional(),
-                label: z.string().max(200).optional(),
-                amount: z.string().max(100).optional(),
-              }),
-              z.object({
-                kind: z.literal("upload"),
-                ref: z.string().min(1).max(200),
-                paths: z.array(z.string().min(1).max(1024)).min(1).max(10),
-                roots: z.array(z.string().min(1).max(1024)).max(2).optional(),
-              }),
-              z.object({
-                kind: z.literal("pay_token"),
-                text: z.string().min(1).max(4096),
-                origin: z.string().url().max(2048),
-                merchantAccountId: z.string().min(1).max(128),
-              }),
-              z
-                .object({
-                  kind: z.enum(["fill", "type"]),
-                  ref: z.string().min(1).max(200).optional(),
-                  text: z.string().max(32_000),
-                  origin: z.string().url().max(2048).optional(),
-                  field: z.enum(["username", "password", "card", "code"]).optional(),
-                  cardField: z.enum(["number", "expiry", "cvc", "postal_code"]).optional(),
-                })
-                // The field decides which input types the helper accepts for a saved login or card.
-                .refine((step) => !step.origin || step.field, "A saved login fill needs its field")
-                // A card detail is hidden and checked only when bound to the merchant's origin.
-                .refine(
-                  (step) => step.field !== "card" || step.origin,
-                  "A card fill needs its origin",
-                )
-                // A one-time code goes into one field of the site that asked for it.
-                .refine(
-                  (step) =>
-                    step.field !== "code" || (step.kind === "fill" && step.ref && step.origin),
-                  "A code fill needs its ref and origin",
-                )
-                .refine(
-                  (step) =>
-                    step.cardField
-                      ? step.kind === "fill" && step.field === "card" && !step.ref
-                      : Boolean(step.ref),
-                  "A fill needs either its ref or, for a card, its card field",
-                ),
-            ]),
-          )
-          .min(1)
-          .max(24),
-      }),
-    ])
-    .safeParse(await c.req.json());
+  const parsed = pageBrowserRequestSchema.safeParse(await c.req.json());
   // Refused here, before anything reaches the computer: the caller learns by this code alone that
   // nothing ran, and may keep a one-time code for another try.
   if (!parsed.success) {
@@ -645,7 +540,8 @@ app.post("/computers/:id/browser", async (c) => {
   }
   const body = parsed.data;
   const carriesSavedLogin =
-    body.command === "act" && body.actions.some((step) => "origin" in step && step.origin);
+    body.command === "hydrate_session" ||
+    (body.command === "act" && body.actions.some((step) => "origin" in step && step.origin));
   const screen = (reuseRecent: boolean) =>
     managedScreen(
       c.req.param("id"),
@@ -656,7 +552,7 @@ app.post("/computers/:id/browser", async (c) => {
       true,
       reuseRecent,
     );
-  const runHelper = ({ container, layout }: Awaited<ReturnType<typeof screen>>) =>
+  const runHelper = ({ container, layout, browserProfile }: Awaited<ReturnType<typeof screen>>) =>
     runContainerCommand(
       container,
       // Arguments go over stdin: origin-bound fills carry saved logins and cards, and argv is
@@ -672,6 +568,9 @@ app.post("/computers/:id/browser", async (c) => {
         env: [
           `DISPLAY=${layout.display}`,
           `RAKAZO_CDP_PORT=${layout.debugPort}`,
+          ...(body.command === "hydrate_session" && browserProfile
+            ? [`RAKAZO_BROWSER_PROFILE=${browserProfile}`]
+            : []),
           "HOME=/home/rakazo",
           "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
           "RAKAZO_BROWSER_WATCH_STDIN=1",
@@ -680,7 +579,7 @@ app.post("/computers/:id/browser", async (c) => {
             ? [`RAKAZO_BROWSER_UPLOAD_MAX_BYTES=${process.env.RAKAZO_BROWSER_UPLOAD_MAX_BYTES}`]
             : []),
         ],
-        timeoutMs: 25_000,
+        timeoutMs: pageBrowserTimeoutMs(body),
         signal,
         stdin: `${JSON.stringify(body)}\n`,
       },
@@ -1182,42 +1081,42 @@ async function stopOrKill(container: Docker.Container): Promise<void> {
 app.post("/computers/:id/stop", async (c) => {
   const id = c.req.param("id");
   const { botId, spaceId } = identityHeaders(c);
-  try {
-    const { container } = await managedContainer(id, botId, spaceId);
-    // The caller gave up on what is running: the computer may be unable to run the checkpoint.
-    const discardUnsaved = c.req.header("x-rakazo-discard-unsaved") === "1";
-    if (discardUnsaved) {
-      // A screen command on a stuck computer can hold the screen lock forever, so this stop
-      // does not wait for it. Stopping the container ends that command and frees the lock.
-      if ((await container.inspect()).State.Running) await stopOrKill(container);
+  const discard = c.req.header("x-rakazo-discard-unsaved") === "1";
+  const stop = async () => {
+    if (discard && c.req.raw.signal.aborted) return c.json({ error: "stop cancelled" }, 409);
+    const { container, info } = await managedContainer(id, botId, spaceId);
+    if (discard) {
+      // A stuck screen command can hold the screen lock until the container exits.
+      if (info.State.Running) await stopOrKill(container);
       clearComputerScreenRegistry(computerScreens, computerScreenBoots, id);
     } else
       await withComputerScreenLock(id, async () => {
         const info = await container.inspect();
-        if (info.State.Running) {
-          try {
-            // Every profile on the home volume, not only screens still held in memory.
-            const checkpoint = await runContainerCommand(container, [
-              "bash",
-              "-c",
-              quiesceBrowserProfilesCommand(),
-            ]);
-            if (checkpoint.code !== 0)
-              throw new Error(checkpoint.stderr || "bot browsers failed to stop");
-          } finally {
-            // Failed profiles remain on the durable home for recovery after restart.
-            await stopOrKill(container);
-            clearComputerScreenRegistry(computerScreens, computerScreenBoots, id);
-          }
+        try {
+          if (!info.State.Running) return;
+          const checkpoint = await runContainerCommand(container, [
+            "bash",
+            "-c",
+            quiesceBrowserProfilesCommand(),
+          ]);
+          if (checkpoint.code !== 0)
+            throw new Error(checkpoint.stderr || "bot browsers failed to stop");
+        } finally {
+          if (info.State.Running) await stopOrKill(container);
+          clearComputerScreenRegistry(computerScreens, computerScreenBoots, id);
         }
-        clearComputerScreenRegistry(computerScreens, computerScreenBoots, id);
       });
     if (botId && screenNetworkMode !== "internal") {
-      await reclaimComputerNetwork(container, botId).catch((error) => {
+      const reclaim = () => reclaimComputerNetwork(container, botId);
+      await (discard ? reclaim() : withBotLifecycleLock(botId, reclaim)).catch((error) => {
         getLogger().error("computer network reclaim failed", error);
       });
     }
     return c.json({ ok: true });
+  };
+  try {
+    // The API can time out before Docker finishes. Keep the next start behind the late kill.
+    return await (discard && botId ? withBotLifecycleLock(botId, stop) : stop());
   } catch (error) {
     if (error instanceof ComputerIdentityError)
       return c.json({ error: "invalid computer identity" }, 403);
@@ -1235,13 +1134,11 @@ app.delete("/computers/:id", async (c) => {
     if (!botId) throw new Error("missing computer identity");
     return await withBotLifecycleLock(botId, async () => {
       const { container } = await managedContainer(id, botId, spaceId);
-      await withComputerScreenLock(id, async () => {
-        await container.remove({ force: true }).catch((error) => {
-          // Already gone is deleted; any other failure may leave the computer running.
-          if ((error as { statusCode?: number })?.statusCode !== 404) throw error;
-        });
-        clearComputerScreenRegistry(computerScreens, computerScreenBoots, id);
+      await container.remove({ force: true }).catch((error) => {
+        // Already gone is deleted; any other failure may leave the computer running.
+        if ((error as { statusCode?: number })?.statusCode !== 404) throw error;
       });
+      forgetRemovedComputerScreens(id);
       if (screenNetworkMode !== "internal") {
         await removeBotNetwork(botId);
       }

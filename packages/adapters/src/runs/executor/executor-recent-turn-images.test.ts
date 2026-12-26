@@ -3,32 +3,19 @@ import type { MessageBlock } from "@rakazo/contracts";
 import type { Deferred } from "@rakazo/core/test-async";
 import { deferred } from "@rakazo/core/test-async";
 import { describe, expect, it, vi } from "vitest";
-import type * as ComputerLifecycleModule from "../../computers/computer-lifecycle.js";
 import { createRunExecutor } from "./executor.js";
+import { executorDeps } from "./executor.test-support.js";
 
 const lifecycleMocks = vi.hoisted(() => ({
   renewComputerExecutionLease: vi.fn(async () => true),
 }));
 
-vi.mock("../../computers/computer-lifecycle.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof ComputerLifecycleModule>()),
-  acquireComputerExecutionLease: async () => null,
-  waitForRunComputerLease: async (
-    _prisma: unknown,
-    input: { computerId: string; botId: string; runId: string },
-  ) => ({ ...input, fence: 7 }),
-  acquireDedicatedScreenLeaseFence: async (
-    _prisma: unknown,
-    input: { computerId: string; botId: string; runId: string },
-  ) => ({
-    computerId: input.computerId,
-    botId: input.botId,
-    runId: input.runId,
-    fence: 7,
+vi.mock("../../computers/computer-lifecycle.js", async (importOriginal) =>
+  (await import("./executor.test-support.js")).fakeComputerLifecycle(importOriginal, {
+    fenced: ["screen", "run"],
+    renewComputerExecutionLease: lifecycleMocks.renewComputerExecutionLease,
   }),
-  provisionComputer: async () => ({ id: "computer-1", kind: "desktop" }),
-  renewComputerExecutionLease: lifecycleMocks.renewComputerExecutionLease,
-}));
+);
 
 const TEXT_ONLY_MODEL = "deepseek/deepseek-v4-flash-0731";
 const VISION_MODEL = "openai/gpt-4o";
@@ -41,6 +28,7 @@ type RunHooks = {
   computerLeaseRenewal?: () => Promise<boolean>;
   /** The model lists the computer's files before answering, which starts the computer. */
   useComputer?: boolean;
+  duringCommand?: () => Promise<void>;
   trigger?: string;
   sourceMessageId?: string;
   /** A reply bound to this run as steering, claimed before any tool runs. */
@@ -135,6 +123,7 @@ async function runWithModel(
   const exportWorkspace = vi.fn(async function* () {
     yield* [];
   });
+  const keepAlive = vi.fn(async () => undefined);
   const releaseScreen = vi.fn(async (..._args: unknown[]) => undefined);
   let request: AgentRunRequest | undefined;
   let steering: Awaited<ReturnType<NonNullable<AgentRunRequest["claimSteering"]>>> = [];
@@ -167,7 +156,7 @@ async function runWithModel(
     $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
     $executeRaw: vi.fn(async () => 0),
     $queryRaw: vi.fn(async () => []),
-    space: { findUnique: vi.fn(async () => null) },
+    space: { findUnique: vi.fn(async () => null), findFirst: vi.fn(async () => null) },
     spaceMember: {
       findUnique: vi.fn(async () => ({ id: "member-1" })),
       findMany: vi.fn(async () => [{ userId: "user-1" }]),
@@ -230,6 +219,7 @@ async function runWithModel(
         nextMessageSeq: 3,
       })),
     },
+    threadRead: { findMany: vi.fn(async () => []) },
     steeringMessage: {
       findMany: vi.fn(async () => []),
     },
@@ -260,6 +250,7 @@ async function runWithModel(
     },
     secret: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
     userModelCredential: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []) },
+    aiDataDecline: { findMany: vi.fn(async () => []) },
     userModelRoleChoice: {
       findMany: vi.fn(async ({ where }: { where: { role: string } }) => {
         if (where.role !== "main") return [];
@@ -278,6 +269,7 @@ async function runWithModel(
         defaultModelId: modelId,
       })),
     },
+    spacePolicy: { findUnique: async () => null },
     taughtSkill: { findMany: vi.fn(async () => []) },
     vaultCredential: { findMany: vi.fn(async () => []) },
     agentSkill: { findMany: vi.fn(async () => []) },
@@ -359,43 +351,44 @@ async function runWithModel(
     hooks.notificationGate.reached.resolve(undefined);
     await hooks.notificationGate.release.promise;
   });
-  const executor = createRunExecutor({
-    prisma,
-    deploymentModelKey: "fake-deployment-key",
-    runtime: { describe: () => ({ capabilities: { scripted } }), run: runtimeRun },
-    sandbox: {
-      describe: () => ({ capabilities: { graphical: Boolean(hooks?.computer) } }),
-      releaseScreen,
-      writeFile,
-      listFiles: vi.fn(async () => []),
-      readFile: vi.fn().mockRejectedValue(new Error("missing")),
-      exportWorkspace,
-    },
-    home: { commit: vi.fn(async () => "fixture-revision") },
-    memory: { read: async () => ({ documents: [] }) },
-    memoryProviders: { resolve: async () => null },
-    artifacts: { get },
-    events: {
-      append: vi.fn(async () => undefined),
-      finalizeRun,
-      claimSteering: vi.fn(async ({ seenIds }: { seenIds: string[] }) =>
-        hooks?.steeringBlocks && !seenIds.includes("reply-steering")
-          ? [
-              {
-                id: "reply-steering",
-                messageId: "reply",
-                text: "Here it is",
-                blocks: hooks.steeringBlocks,
-              },
-            ]
-          : [],
-      ),
-    },
-    jobs: { enqueue: vi.fn(async () => undefined) },
-    notifications: hooks?.notificationGate ? { send: notificationSend } : undefined,
-    secrets: [],
-    secretStore: { load: async () => "fake-key" },
-  } as unknown as Parameters<typeof createRunExecutor>[0]);
+  const executor = createRunExecutor(
+    executorDeps({
+      prisma,
+      deploymentModelKey: "fake-deployment-key",
+      runtime: { describe: () => ({ capabilities: { scripted } }), run: runtimeRun },
+      sandbox: {
+        describe: () => ({ capabilities: { graphical: Boolean(hooks?.computer) } }),
+        keepAlive,
+        releaseScreen,
+        writeFile,
+        listFiles: vi.fn(async () => {
+          await hooks?.duringCommand?.();
+          return [];
+        }),
+        readFile: vi.fn().mockRejectedValue(new Error("missing")),
+        exportWorkspace,
+      },
+      artifacts: { get },
+      events: {
+        append: vi.fn(async () => undefined),
+        finalizeRun,
+        claimSteering: vi.fn(async ({ seenIds }: { seenIds: string[] }) =>
+          hooks?.steeringBlocks && !seenIds.includes("reply-steering")
+            ? [
+                {
+                  id: "reply-steering",
+                  messageId: "reply",
+                  text: "Here it is",
+                  blocks: hooks.steeringBlocks,
+                },
+              ]
+            : [],
+        ),
+      },
+      notifications: hooks?.notificationGate ? { send: notificationSend } : undefined,
+      secretStore: { load: async () => "fake-key" },
+    }),
+  );
 
   const execution = executor.continueRun(run.id, "worker-1");
   if (hooks?.runtimeGate) await hooks.runtimeGate.reached.promise;
@@ -413,6 +406,7 @@ async function runWithModel(
     prisma,
     run,
     releaseScreen,
+    keepAlive,
     execution,
     notificationSend,
   };
@@ -612,7 +606,9 @@ describe("recent turn images follow model vision", () => {
     expect(request.fallbackModels).toEqual([]);
     expect(request.resolveFallbackModel).toBeUndefined();
     expect(prisma.userModelRoleChoice.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { userId: "user-1", role: "main" } }),
+      expect.objectContaining({
+        where: expect.objectContaining({ userId: "user-1", role: "main" }),
+      }),
     );
   });
 
@@ -649,11 +645,11 @@ describe("recent turn images follow model vision", () => {
       );
       expect(prisma.userModelPreference.findFirst).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: {
+          where: expect.objectContaining({
             userId: "user-1",
             modelId: backup.modelId,
             credential: { provider: backup.provider },
-          },
+          }),
         }),
       );
       expect(prisma.secret.findFirst).toHaveBeenCalledExactlyOnceWith({
@@ -698,7 +694,11 @@ describe("recent turn images follow model vision", () => {
     );
     expect(prisma.userModelCredential.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: "work-credential", userId: "user-1", provider: backup.provider },
+        where: expect.objectContaining({
+          id: "work-credential",
+          userId: "user-1",
+          provider: backup.provider,
+        }),
       }),
     );
     expect(prisma.userModelPreference.findFirst).not.toHaveBeenCalled();
@@ -742,6 +742,23 @@ describe("screen lifecycle after run completion", () => {
     expect(unfinished.releaseScreen).toHaveBeenCalledOnce();
     expect(unfinished.releaseScreen.mock.calls[0]?.[1]).not.toHaveProperty("keepScreenWarm");
     expect(unfinished.releaseScreen.mock.calls[0]?.[1]).toMatchObject({ screenLeaseId: "run-1:7" });
+  });
+
+  it("renews the provider during one long tool call and stops renewing on completion", async () => {
+    vi.useFakeTimers();
+    try {
+      const { keepAlive } = await runWithModel(VISION_MODEL, undefined, false, false, true, {
+        useComputer: true,
+        duringCommand: async () => {
+          await vi.advanceTimersByTimeAsync(21 * 60_000);
+        },
+      });
+      expect(keepAlive).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      expect(keepAlive).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ignores in-flight lease renewal after successful completion", async () => {

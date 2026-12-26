@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { rpc } from "../query/rpc";
 import type { ArtifactTarget } from "./artifact-open";
-import { decodeArtifactBase64 } from "./artifact-open";
+import { fetchArtifactBlob } from "./artifact-open";
 
 type ImageDownload = {
   promise: Promise<string>;
@@ -39,14 +38,10 @@ function acquireDownload(target: ArtifactTarget, artifactId: string) {
       objectUrl: null,
       settled: false,
       bytes: 0,
-      promise: rpc.artifacts
-        .get({ ...target, artifactId })
-        .then((artifact) => {
-          const bytes = decodeArtifactBase64(artifact.contentBase64);
-          entry.bytes = bytes.byteLength;
-          entry.objectUrl = URL.createObjectURL(
-            new Blob([new Uint8Array(bytes)], { type: artifact.mimeType }),
-          );
+      promise: fetchArtifactBlob(target, artifactId)
+        .then((blob) => {
+          entry.bytes = blob.size;
+          entry.objectUrl = URL.createObjectURL(blob);
           return entry.objectUrl;
         })
         .catch((error) => {
@@ -130,11 +125,11 @@ export function useArtifactImage(
   enabled = true,
   keeper?: ArtifactImageKeeper,
 ) {
-  const [src, setSrc] = useState<string | null>(null);
+  const [image, setImage] = useState<{ key: string; src: string } | null>(null);
   const botId = target && "botId" in target ? target.botId : undefined;
   const groupId = target && "groupId" in target ? target.groupId : undefined;
   useEffect(() => {
-    setSrc(null);
+    setImage(null);
     if (!enabled || (!botId && !groupId)) return;
     let cancelled = false;
     const owner: ArtifactTarget = botId ? { botId } : { groupId: groupId! };
@@ -143,7 +138,7 @@ export function useArtifactImage(
       .then((objectUrl) => {
         if (cancelled) return;
         keeper?.keep(download.key, download.entry);
-        setSrc(objectUrl);
+        setImage({ key: download.key, src: objectUrl });
       })
       .catch(() => undefined);
     return () => {
@@ -151,5 +146,5 @@ export function useArtifactImage(
       download.release();
     };
   }, [artifactId, botId, groupId, enabled, keeper]);
-  return src;
+  return enabled && target && image?.key === downloadKey({ target, artifactId }) ? image.src : null;
 }

@@ -1,5 +1,6 @@
 import * as z from "zod";
 import { PAGE_TITLE_MAX_LENGTH } from "../artifacts/pages.js";
+import { BotEmailRecipientSchema } from "../bots/bot-email.js";
 import {
   botSecretDestinationSchema,
   LoginFieldLabels,
@@ -12,12 +13,13 @@ import { McpTransportSchema } from "../integrations/mcp.js";
 import { McpAppCspSchema } from "../integrations/mcp-app.js";
 import { OutgoingDraft } from "../integrations/outgoing-draft.js";
 import { ToolQuestionSchema } from "../integrations/tool-question.js";
+import { PhoneCallEndReason, PhoneCallStatus } from "../phone-calls/phone-calls.js";
+import { MAX_CHART_DATA_ROWS } from "./chart-limits.js";
+import { PointSourceBlock } from "./point-sources.js";
 
 export const MessageRole = z.enum(["user", "bot", "system"]);
 export const BotMessageIntent = z.enum(["request", "result", "question", "status", "fyi"]);
 export type BotMessageIntent = z.infer<typeof BotMessageIntent>;
-
-export const MAX_CHART_DATA_ROWS = 5_000;
 
 const ChartSpec = z.record(z.string(), z.any());
 
@@ -48,6 +50,31 @@ const ChartBlock = z
       message: `Chart data exceeds the ${MAX_CHART_DATA_ROWS.toLocaleString("en-US")}-row limit`,
     });
   });
+
+export const ProductItemSchema = z.strictObject({
+  title: z.string().trim().min(1).max(200),
+  href: z.string().max(2_048).optional(),
+  /** The store's page for the order this item is in, once it is bought. */
+  orderHref: z.string().max(2_048).optional(),
+  images: z.array(z.string().max(2_048)).max(5),
+  isHotel: z.boolean().optional(),
+  price: z.string().max(80).optional(),
+  badge: z.string().max(80).optional(),
+  store: z.string().max(120).optional(),
+  rating: z.number().min(0).max(5).optional(),
+  reviews: z.number().int().nonnegative().optional(),
+  /** False for a sold-out item, which can offer to watch for its restock. */
+  inStock: z.boolean().optional(),
+  /** The option shown, such as a size or color. */
+  variant: z.string().trim().min(1).max(120).optional(),
+});
+
+const MAX_PRODUCTS = 10;
+export const ProductsInputSchema = z.strictObject({
+  items: z.array(ProductItemSchema).min(1).max(MAX_PRODUCTS),
+});
+export const ProductsBlock = ProductsInputSchema.extend({ kind: z.literal("products") });
+export type ProductItem = z.infer<typeof ProductItemSchema>;
 
 /** What a routine row in the chat says happened. */
 export const RoutineEventChange = z.enum([
@@ -101,6 +128,7 @@ export const RoutineApprovalField = z.enum([
   "schedule",
   "timezone",
   "nextRun",
+  "sendToMessagingApp",
   "inChat",
   "prompt",
 ]);
@@ -121,7 +149,12 @@ const RoutineUpdateApproval = z.object({
 export type RoutineUpdateApproval = z.infer<typeof RoutineUpdateApproval>;
 
 export const MessageBlock = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("text"), text: z.string() }),
+  z.object({
+    kind: z.literal("text"),
+    text: z.string(),
+    /** A peer turn's reply the person needs to see in their own chat. */
+    peerInline: z.literal(true).optional(),
+  }),
   z.object({
     kind: z.literal("card"),
     lines: z.array(z.object({ k: z.string(), v: z.string() })),
@@ -146,6 +179,11 @@ export const MessageBlock = z.discriminatedUnion("kind", [
       .optional(),
     detail: z.string().optional(),
     detailFormat: z.enum(["text", "code"]).optional(),
+    /** Older clients keep showing the text literally. */
+    detailMarkdown: z.literal(true).optional(),
+    multiple: z.literal(true).optional(),
+    selectedIds: z.array(Id).optional(),
+    otherAnswer: z.string().optional(),
     /** A proposed routine edit. The detail remains readable by clients using the plain card. */
     routineUpdate: RoutineUpdateApproval.optional(),
     /** On a payment card, the order as the page shows it, drawn as a receipt in place of `detail`. */
@@ -167,6 +205,12 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     sharedBrowser: z.literal(true).optional(),
     /** On a fetch approval, the site an "always" answer allows. */
     site: z.string().optional(),
+    /** On a fetch approval, the card may also be answered to allow every site. */
+    emailEnvelope: z
+      .object({ to: z.array(BotEmailRecipientSchema), cc: z.array(BotEmailRecipientSchema) })
+      .optional(),
+    emailRecipients: z.array(BotEmailRecipientSchema).min(1).max(10).optional(),
+    anySite: z.literal(true).optional(),
     status: z.enum(["pending", "answered"]).optional(),
     answer: z.string().optional(),
     /** Composer message that durably records this answer; absent on older or card-only replies. */
@@ -200,6 +244,9 @@ export const MessageBlock = z.discriminatedUnion("kind", [
         description, and an Authorize button that flips to connected. */
     kind: z.literal("app_connect"),
     organizationConnectionId: z.string().optional(),
+    requestedByUserId: z.string().optional(),
+    accountParentId: z.string().optional(),
+    accountServerId: z.string().optional(),
     /** Absent on cards stored before connector ids; the server reads those as its default. */
     connectorId: z.string().optional(),
     provider: z.string(),
@@ -240,7 +287,32 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     opening: z.string(),
     status: z.enum(["ringing", "answered", "declined", "missed"]),
     expiresAt: z.string(),
+    /** Lets the answering client recover if the acceptance response is lost. */
+    answerKey: z.uuid().optional(),
+    answerConfirmed: z.literal(true).optional(),
     /** Connected time the user's client measured after answering. */
+    durationSeconds: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
+    /**
+     * A phone call the bot placed to a business for the user, tracked from dialing to its
+     * outcome. The transcript lives on the call; `lines` counts it so a client re-reads it when
+     * the count changes.
+     */
+    kind: z.literal("phone_call"),
+    callId: z.uuid(),
+    /** E.164 number the call went to. */
+    to: z.string(),
+    /** Who the bot said the number belongs to. */
+    toLabel: z.string(),
+    goal: z.string(),
+    status: PhoneCallStatus,
+    endReason: PhoneCallEndReason.optional(),
+    /** The call agent's summary once it ends: what was agreed, reference numbers, next steps. */
+    outcome: z.string().optional(),
+    /** What the call agent is waiting on the user for; their next message on the card answers it. */
+    question: z.string().optional(),
+    lines: z.number().int().nonnegative(),
     durationSeconds: z.number().int().nonnegative().optional(),
   }),
   z.object({ kind: z.literal("meta"), text: z.string() }),
@@ -260,20 +332,30 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     name: z.string().max(200),
     /** A webhook starts the routine: the creator's client can show its URL and the bot's key. */
     webhook: z.literal(true).optional(),
+    /** A Git webhook starts the routine: the creator's client can show its Git URL and secret. */
+    github: z.literal(true).optional(),
   }),
   /**
    * Marks a user message as what woke the bot (a webhook, an email, a chat message). Its text
    * block is the bot's full prompt, so chats, previews and search leave the message out.
    */
-  z.object({ kind: z.literal("delivery") }),
+  z.object({ kind: z.literal("delivery"), hop: z.number().int().min(1).optional() }),
   z.object({
     kind: z.literal("progress"),
     text: z.string(),
     /** Provider-generated tool status rather than assistant-authored narration. */
     activity: z.literal(true).optional(),
+    modelRetry: z.literal(true).optional(),
+    /** Scheduled resumption after a provider usage limit. Epoch milliseconds. */
+    quotaRetryAt: z.number().int().positive().optional(),
     /** The person sees this text as the reply while it is written, so a call can say it then. */
     shown: z.literal(true).optional(),
     pendingToolNames: z.array(z.string()).optional(),
+  }),
+  z.object({
+    /** Transient live reasoning text shown when tool activity is on; never persisted. */
+    kind: z.literal("thinking"),
+    text: z.string(),
   }),
   z.object({
     kind: z.literal("steps"),
@@ -281,6 +363,7 @@ export const MessageBlock = z.discriminatedUnion("kind", [
       z.object({
         label: z.string(),
         count: z.number().int().positive(),
+        viaCodeMode: z.literal(true).optional(),
         /** What the bot wrote just before this step, kept out of its reply. */
         note: z.string().optional(),
         /** How many of this step's calls succeeded, failed, or were stopped before finishing. */
@@ -294,12 +377,20 @@ export const MessageBlock = z.discriminatedUnion("kind", [
       }),
     ),
     durationMs: z.number().int().nonnegative().optional(),
+    /** A quiet peer turn's collapsed work, kept in the transcript. */
+    peerInline: z.literal(true).optional(),
+    /** The final peer reply for conversation retention, separate from working notes. */
+    peerReply: z.string().optional(),
   }),
   z.object({
     kind: z.literal("subagent"),
     agentId: z.string(),
     name: z.string(),
     task: z.string(),
+    activity: z
+      .array(z.object({ label: z.string(), count: z.number().int().positive() }))
+      .optional(),
+    filesMessageId: Id.optional(),
     status: z.enum(["running", "completed", "failed"]),
     progress: z.string().optional(),
     result: z.string().optional(),
@@ -338,6 +429,8 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     status: z.enum(["draft", "saved"]),
   }),
   ChartBlock,
+  ProductsBlock,
+  PointSourceBlock,
   z.object({
     /** Approval card for an agent-created MCP server. The user completes the
         OAuth popup (or confirms no authorization is needed) in the UI. The
@@ -360,6 +453,8 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     kind: z.literal("image"),
     /** Explicit visual input requested by a confirmation-aware client. */
     imageHandling: z.literal("confirm").optional(),
+    /** The sender kept the image in chat and excluded it from model turns. */
+    skipModel: z.literal(true).optional(),
     artifactId: Id,
     mimeType: z.string(),
     name: z.string(),
@@ -435,6 +530,8 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     toBotName: z.string(),
     text: z.string(),
     intent: BotMessageIntent.optional(),
+    /** True when delivery explicitly left the sender's chat unread. */
+    markUnread: z.literal(true).optional(),
   }),
   z.object({
     /** Delivered into the receiving bot's own chat as the prompt that woke it. */
@@ -447,12 +544,30 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     returnToMessageId: Id.optional(),
     /** Links in a bot-started chain; absent when a person started it. */
     hop: z.number().int().nonnegative().optional(),
+    /** The update includes files on a shared computer instead of attachment blocks. */
+    hasSharedFiles: z.literal(true).optional(),
+    /** True when delivery explicitly left the recipient's chat unread. */
+    markUnread: z.literal(true).optional(),
+    /** True when the sender already posted a user-visible message in its own chat during this run. */
+    senderMessagedUser: z.literal(true).optional(),
   }),
 ]);
 export type MessageBlock = z.infer<typeof MessageBlock>;
 
+export function peerReceiptMarksUnread(blocks: unknown): boolean {
+  return (
+    Array.isArray(blocks) &&
+    blocks.some(
+      (block) =>
+        (block?.kind === "bot_message_received" || block?.kind === "bot_message_sent") &&
+        block.markUnread === true,
+    )
+  );
+}
+
 /** One call a reply kept for the bot's later turns: what it was sent and what came back. */
 export const ToolStepCallSchema = z.object({
+  viaCodeMode: z.literal(true).optional(),
   /** The call's arguments as JSON. */
   arguments: z.string().optional(),
   result: z.string().optional(),
@@ -483,6 +598,12 @@ export type HistoryToolStep = Extract<MessageBlock, { kind: "steps" }>["steps"][
   tool?: string;
   calls?: ToolStepCall[];
 };
+
+export function isModelImageBlock(
+  block: MessageBlock,
+): block is Extract<MessageBlock, { kind: "image" }> & { skipModel?: never } {
+  return block.kind === "image" && block.skipModel !== true;
+}
 
 /**
  * The run of consecutive pictures that starts at `index`, or null when `index` is not a picture or

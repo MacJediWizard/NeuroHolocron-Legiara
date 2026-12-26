@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./components/header-fade.css";
 @import "@rakazo/ui-web/styles.css";
 
 @source "../../packages/ui-web/src/**/*.{ts,tsx}";
@@ -154,4 +155,11 @@ body,
 [data-finding] ::highlight(rk-find-current) {
   background-color: var(--primary);
   color: var(--primary-foreground);
+}
+
+/* A reaction chip whose count changed (pages/shell/chat/message-reaction-chips.tsx). */
+@keyframes rk-reaction-bump {
+  50% {
+    transform: scale(1.12);
+  }
 }

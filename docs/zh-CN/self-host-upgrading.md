@@ -4,6 +4,10 @@
 
 将部署迁移到新版本、处理一次性迁移，并可选择让更新器 sidecar 代为执行。更新前先[备份并演练](./self-host-backups.md)，确认能恢复，并保留原有加密密钥。
 
+## 获知版本落后
+
+当服务器由官方提交构建（设置了 `GIT_SHA`，例如已发布镜像）时，`/admin` 页面会显示当前构建落后最新稳定发布的天数。API 仅在管理员打开该页面时从公开的 GitHub API 查询，最多每六小时一次。无网络访问时查询会静默失败，不会显示提示。
+
 ## 镜像版安装器
 
 对于使用 `install-images.sh` 安装的实例，在原安装目录保留 `.env`，重新运行安装器。
@@ -145,8 +149,8 @@ WHERE "connectorId" = 'pipedream' AND "status" = 'connected' AND "providerRef" =
 `.github/workflows/publish-server-image.yml` 将镜像发布到 `ghcr.io/<owner>/<repo>/…`，由 `${{ github.repository }}` 推导，
 因此 fork 的 CI 会写入 fork 自己的命名空间。本仓库为：
 
-| 镜像                                                   | 内容                                                |
-| ------------------------------------------------------ | --------------------------------------------------- |
+| 镜像                              | 内容                                                |
+| --------------------------------- | --------------------------------------------------- |
 | `ghcr.io/macjediwizard/neuroholocron-legiara/app`      | api、worker、web 与沙箱监督进程，同一镜像、不同命令 |
 | `ghcr.io/macjediwizard/neuroholocron-legiara/computer` | 用作各机器人计算机的 Linux 桌面                     |
 | `ghcr.io/macjediwizard/neuroholocron-legiara/updater`  | 更新器 sidecar，并包含 Docker CLI                   |
@@ -202,8 +206,6 @@ Fork 构建失败也会恢复更新前的分支与提交。数据库迁移不会
 工作树脏或未跟踪会在执行前拒绝继续。
 
 ## 定时稳定版更新 {#scheduled-stable-updates}
-
-> **说明：** 以下能力在合并 [PR #5042](https://github.com/macjediwizard/neuroholocron-legiara/pull/5042) 后与英文版一致；合并前仓库可能尚无 `RAKAZO_AUTO_UPDATE_INTERVAL_HOURS` 等配置项。
 
 生产 Compose 与无需检出的 `docker-compose.images.yml` 均提供可选的 `updater` profile。**仅启动 profile 不会启用定时调度**；
 它会授予 root 等价的 Docker 访问权限，除非需要更新工具，否则保持关闭。

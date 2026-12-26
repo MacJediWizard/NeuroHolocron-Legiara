@@ -93,10 +93,10 @@ const FIXTURES = {
 // text; a patch that matches neither spelling means upstream changed the code, and fails the run.
 // No hosted server exists for this fork, so a first launch opens setup, without a Cloud choice.
 const PATCHES = {
-  // Both paths were redirects to upstream's payment pages; GENERATED serves this fork's page.
+  // These paths were redirects to upstream's payment pages; GENERATED serves this fork's pages.
   "apps/www/vercel.json": [
     [
-      /\{\n {6}"source": "\/supporter",[^}]*\},\n {4}\{\n {6}"source": "\/priority-support",[^}]*\},\n {4}\{\n {6}"source": "\/discord",/,
+      /\{\n {6}"source": "\/supporter",(?:[^}]*\},\n {4}\{\n {6}"source": "\/(?:priority-support|managed-hosting)",)+[^}]*\},\n {4}\{\n {6}"source": "\/discord",/,
       '{\n      "source": "/discord",',
     ],
   ],

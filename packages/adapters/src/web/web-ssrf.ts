@@ -1,23 +1,32 @@
 import { lookup } from "node:dns/promises";
 import { MIMEType } from "node:util";
+import { isBlockedHostname, isNonPublicAddress } from "@rakazo/contracts";
 import {
-  ipVersion,
-  isCloudMetadataHost,
-  isInternalHostname,
-  isNonPublicAddress,
-  normalizeHost,
-} from "@rakazo/contracts";
-import { ResponseTooLargeError, readBoundedResponseBytes } from "@rakazo/core";
+  parseRetryAfter,
+  ResponseTooLargeError,
+  readBoundedResponseBytes,
+  withAbort,
+} from "@rakazo/core";
 import type { Dispatcher } from "undici";
 import type { ResolvedAddress, ResolveHostname } from "../network/network-address.js";
-import { egressRefused } from "../network/network-address.js";
+import { egressRefused, privateAddressReason } from "../network/network-address.js";
 import { createCheckedProxyDispatcher } from "../network/proxy-dispatcher.js";
-import { fetchPairedWithDispatcher } from "../network/undici-fetch.js";
+import { dispatcherFetch, fetchPairedWithDispatcher } from "../network/undici-fetch.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const DEFAULT_USER_AGENT = "Legiara/0.1 (+https://github.com/macjediwizard/neuroholocron-legiara)";
+
+export class WebHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterMs: number | undefined,
+  ) {
+    super(`Request failed: HTTP ${status}`);
+    this.name = "WebHttpError";
+  }
+}
 
 export type { ResolveHostname } from "../network/network-address.js";
 
@@ -34,6 +43,8 @@ export interface SafeWebFetchOptions {
   truncate?: boolean;
   /** Refuse any hop, redirects included, whose port is not listed. */
   allowedPorts?: readonly number[];
+  /** Whether a redirect may be followed to this address; a refused one is a refused destination. */
+  allowRedirect?: (next: URL) => boolean;
   /**
    * Test seam for dispatcher teardown. Defaults to `dispatcher.close()`.
    * Always raced against the shared operation deadline.
@@ -94,13 +105,14 @@ async function resolvePublicHost(
   return addresses;
 }
 
-export function isBlockedHostname(hostname: string): boolean {
-  const host = normalizeHost(hostname);
-  if (isInternalHostname(host) || isCloudMetadataHost(host)) return true;
-  return ipVersion(host) !== 0 && isNonPublicAddress(host);
-}
+export { isBlockedHostname };
 
-type SafeWebResponse<Body> = { url: string; body: Body; contentType: string | null };
+type SafeWebResponse<Body> = {
+  url: string;
+  status: number;
+  body: Body;
+  contentType: string | null;
+};
 
 export async function fetchSafeWebText(
   url: string,
@@ -165,6 +177,7 @@ export async function fetchSafeWebBytes(
       redirectsRemaining: options.maxRedirects ?? MAX_REDIRECTS,
       truncate: options.truncate ?? false,
       allowedPorts: options.allowedPorts,
+      allowRedirect: options.allowRedirect,
     }),
   );
 }
@@ -212,6 +225,29 @@ export async function fetchSafeHttpRequest(
   });
 }
 
+/**
+ * A fetch for one long-lived client whose endpoint someone other than the operator chose: every
+ * connection must reach a public address, checked as it opens, and redirects are refused.
+ */
+export function createPublicOnlyFetch(
+  resolve: ResolveHostname = defaultResolveHostname,
+): typeof globalThis.fetch {
+  const dispatcher = createCheckedProxyDispatcher(resolve, assertPublicDestination);
+  return ((input: string | URL, init?: RequestInit) => {
+    const hostname = new URL(input).hostname.replace(/^\[|\]$/g, "");
+    // An IP literal never reaches the dispatcher's lookup.
+    if (isBlockedHostname(hostname)) {
+      throw egressRefused(hostname, new Error("URL targets a private or internal host"));
+    }
+    return dispatcherFetch(input, { ...init, redirect: "error", dispatcher } as RequestInit);
+  }) as typeof globalThis.fetch;
+}
+
+function assertPublicDestination(addresses: ResolvedAddress[], hostname: string): void {
+  if (isBlockedHostname(hostname)) throw new Error("URL targets a private or internal host");
+  assertPublicAddresses(addresses);
+}
+
 async function withSafeEgress<T>(
   options: SafeWebFetchOptions,
   run: (egress: {
@@ -224,10 +260,7 @@ async function withSafeEgress<T>(
   const resolve = options.resolveHostname ?? defaultResolveHostname;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const baseFetch = fetchPairedWithDispatcher(options.fetch);
-  const dispatcher = createCheckedProxyDispatcher(resolve, (addresses, hostname) => {
-    if (isBlockedHostname(hostname)) throw new Error("URL targets a private or internal host");
-    assertPublicAddresses(addresses);
-  });
+  const dispatcher = createCheckedProxyDispatcher(resolve, assertPublicDestination);
   // One deadline for the whole redirect chain + body read + cleanup, not per hop.
   const signal = combineSignals(options.signal, AbortSignal.timeout(timeoutMs));
   const cleanup =
@@ -270,6 +303,7 @@ async function followRedirects(
     redirectsRemaining: number;
     truncate: boolean;
     allowedPorts?: readonly number[];
+    allowRedirect?: (next: URL) => boolean;
   },
 ): Promise<SafeWebResponse<Uint8Array>> {
   if (state.signal.aborted) {
@@ -303,6 +337,11 @@ async function followRedirects(
       throw new Error("Redirect missing Location header");
     }
     const next = new URL(location, validated.href);
+    if (state.allowRedirect && !state.allowRedirect(next)) {
+      await cancelResponseBody(response, state.signal);
+      // The message never names the address: it can carry a token.
+      throw egressRefused(next.hostname, new Error("Redirect leaves the allowed site"));
+    }
     const headers = next.origin === validated.origin ? state.headers : undefined;
     // Release this hop before following — do not leave the body open across recursion.
     await cancelResponseBody(response, state.signal);
@@ -315,7 +354,7 @@ async function followRedirects(
 
   if (!response.ok) {
     await cancelResponseBody(response, state.signal);
-    throw new Error(`Request failed: HTTP ${response.status}`);
+    throw new WebHttpError(response.status, parseRetryAfter(response.headers.get("retry-after")));
   }
 
   const contentLength = response.headers.get("content-length");
@@ -328,7 +367,12 @@ async function followRedirects(
     ? await readBodyPrefix(response, state.maxBytes, state.signal)
     : await readBodyCapped(response, state.maxBytes, state.signal);
 
-  return { url: validated.href, body, contentType: response.headers.get("content-type") };
+  return {
+    url: validated.href,
+    status: response.status,
+    body,
+    contentType: response.headers.get("content-type"),
+  };
 }
 
 async function cancelResponseBody(response: Response, signal: AbortSignal): Promise<void> {
@@ -385,32 +429,12 @@ async function readBodyPrefix(
 
 function assertPublicAddresses(addresses: ResolvedAddress[]): void {
   if (addresses.length === 0 || addresses.some((entry) => isNonPublicAddress(entry.address))) {
-    throw new Error("URL resolves to a private address");
+    throw new Error(`URL ${privateAddressReason(addresses)}`);
   }
 }
 
 function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error("Request timed out");
-}
-
-/** Race a promise against an AbortSignal so stalled work cannot outlive the deadline. */
-export function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(abortError(signal));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortError(signal));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
 }
 
 function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal {

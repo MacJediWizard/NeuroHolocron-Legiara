@@ -1,7 +1,7 @@
-import { bestEffort } from "@rakazo/logging";
+import { createHash } from "node:crypto";
+import { memoryHttpRequest } from "../../../memory/memory-http.js";
 import type { LocalServiceConnection } from "../../../network/local-service-endpoint.js";
 import { fetchLocalService } from "../../../network/local-service-endpoint.js";
-import { readBodyCapped } from "../../../web/web-ssrf.js";
 
 export const HINDSIGHT_CLOUD_BASE_URL = "https://api.hindsight.vectorize.io";
 
@@ -17,7 +17,6 @@ export const HINDSIGHT_PURGE_TIMEOUT_MS = 10_000;
 export const HINDSIGHT_STATUS_TIMEOUT_MS = 10_000;
 /** Fact extraction writes have a bounded budget separate from long-form reflection. */
 export const HINDSIGHT_WRITE_TIMEOUT_MS = 30_000;
-const MAX_HINDSIGHT_RESPONSE_BYTES = 1024 * 1024;
 
 export interface HindsightConnectionConfig extends LocalServiceConnection {
   /** Empty for a self-hosted server without authentication. */
@@ -42,11 +41,6 @@ export interface HindsightRecallResult {
 
 const INVALID = "Hindsight returned an invalid response.";
 
-function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
 async function hindsightRequest(
   config: HindsightConnectionConfig,
   path: string,
@@ -62,49 +56,37 @@ async function hindsightRequest(
     reportStatus?: boolean;
   } = {},
 ): Promise<{ ok: true; value: unknown } | Extract<HindsightWriteResponse, { ok: false }>> {
-  const signal = requestSignal(options.timeoutMs ?? HINDSIGHT_TIMEOUT_MS, options.signal);
-  const url = `${config.baseUrl.replace(/\/+$/, "")}${path}`;
   const method = options.method ?? "POST";
-  const sendsBody = method === "POST";
-  const init: RequestInit = {
+  const result = await memoryHttpRequest({
+    url: `${config.baseUrl.replace(/\/+$/, "")}${path}`,
     method,
-    headers: {
-      ...(config.apiKey !== "" ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      ...(sendsBody ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(sendsBody ? { body: JSON.stringify(body ?? {}) } : {}),
-    redirect: "error",
-    signal,
-  };
-  let response: Response;
-  try {
-    response =
+    apiKey: config.apiKey,
+    body: method === "POST" ? (body ?? {}) : undefined,
+    timeoutMs: options.timeoutMs ?? HINDSIGHT_TIMEOUT_MS,
+    signal: options.signal,
+    readJson: options.readJson,
+    service: "Hindsight",
+    fetch: (url, init) =>
       config.baseUrl === HINDSIGHT_CLOUD_BASE_URL
-        ? await (config.fetch ?? fetch)(url, init)
-        : await fetchLocalService(config, url, init);
-  } catch {
-    return { ok: false, error: "Hindsight is unreachable or the request timed out." };
+        ? (config.fetch ?? fetch)(url, init)
+        : fetchLocalService(config, url, init),
+  });
+  if (result.ok) return { ok: true, value: result.data };
+  if (result.status === undefined) {
+    return {
+      ok: false,
+      error: result.read
+        ? "Hindsight returned an unreadable response."
+        : "Hindsight is unreachable or the request timed out.",
+    };
   }
-  if (!response.ok || !options.readJson) {
-    await bestEffort("cancel unread response body", response.body?.cancel());
-    if (response.status === 404 && options.allowNotFound) return { ok: true, value: null };
-    return response.ok
-      ? { ok: true, value: undefined }
-      : {
-          ok: false,
-          error: `Hindsight request failed: ${response.status}`,
-          ...(ACCOUNT_REFUSED_STATUSES.has(response.status)
-            ? { accountRefused: true as const }
-            : {}),
-          ...(options.reportStatus ? { status: response.status } : {}),
-        };
-  }
-  try {
-    const bytes = await readBodyCapped(response, MAX_HINDSIGHT_RESPONSE_BYTES, signal);
-    return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) };
-  } catch {
-    return { ok: false, error: "Hindsight returned an unreadable response." };
-  }
+  if (result.status === 404 && options.allowNotFound) return { ok: true, value: null };
+  return {
+    ok: false,
+    error: `Hindsight request failed: ${result.status}`,
+    ...(ACCOUNT_REFUSED_STATUSES.has(result.status) ? { accountRefused: true as const } : {}),
+    ...(options.reportStatus ? { status: result.status } : {}),
+  };
 }
 
 function bankPath(bank: string): string {
@@ -113,6 +95,48 @@ function bankPath(bank: string): string {
 
 function operationPath(bank: string, operationId: string): string {
   return `${bankPath(bank)}/operations/${encodeURIComponent(operationId)}`;
+}
+
+function sessionPath(bank: string, session: string): string {
+  // Session ids have a 256-character ceiling, shorter than legacy document ids.
+  const id = session.length <= 256 ? session : createHash("sha256").update(session).digest("hex");
+  return `${bankPath(bank)}/sessions/${encodeURIComponent(id)}`;
+}
+
+/** Only a missing Sessions route permits a second write through the older retain API. */
+export async function appendHindsightSession(
+  config: HindsightConnectionConfig,
+  bank: string,
+  session: string,
+  body: object,
+  signal: AbortSignal,
+): Promise<HindsightResponse<boolean>> {
+  const result = await hindsightRequest(config, sessionPath(bank, session), body, {
+    signal,
+    timeoutMs: HINDSIGHT_WRITE_TIMEOUT_MS,
+    reportStatus: true,
+  });
+  if (!result.ok)
+    return result.status === 404 || result.status === 405 ? { ok: true, value: false } : result;
+  return { ok: true, value: true };
+}
+
+/** Deleting a session stops future saves but leaves its document in the bank. */
+export async function deleteHindsightSession(
+  config: HindsightConnectionConfig,
+  bank: string,
+  session: string,
+  signal: AbortSignal,
+): Promise<HindsightResponse<boolean>> {
+  const result = await hindsightRequest(config, sessionPath(bank, session), undefined, {
+    method: "DELETE",
+    signal,
+    timeoutMs: HINDSIGHT_PURGE_TIMEOUT_MS,
+    allowNotFound: true,
+    reportStatus: true,
+  });
+  if (!result.ok && result.status === 405) return { ok: true, value: false };
+  return result.ok ? { ok: true, value: result.value !== null } : result;
 }
 
 function done(

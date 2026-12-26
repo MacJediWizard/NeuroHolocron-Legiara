@@ -34,6 +34,9 @@ export const DIRECT_TOOL_LIMIT = 20;
 export const SELECTED_SCHEMA_MAX_BYTES = 100_000;
 const MAX_TOOL_NAME_LENGTH = 200;
 export const MAX_DESCRIPTION_LENGTH = 500;
+// Loading is the step before a call, and servers put argument shapes and examples in the
+// description, so a load returns it nearly whole; search hits keep the short form.
+export const MAX_LOADED_DESCRIPTION_LENGTH = 20_000;
 
 export type CatalogEntry = { id: string; tool: ConnectorTool; group: string };
 
@@ -66,6 +69,19 @@ export function lazyCatalogTools(
   return lazyCatalogToolDefinitions(prefix, connectorId, label, groupedNames(entries));
 }
 
+/** Saved turns may have paused on either a direct tool or a catalog wrapper. */
+export function deferredCatalogTools(
+  prefix: string,
+  connectorId: string,
+  label: string,
+  resumedTools?: ConnectorTool[],
+) {
+  const catalog = lazyCatalogToolDefinitions(prefix, connectorId, label, [], true);
+  return resumedTools && resumedTools.length <= DIRECT_TOOL_LIMIT
+    ? [...catalog, ...resumedTools]
+    : catalog;
+}
+
 export function isLazyCatalogControlRoute(route: ConnectorRoute | undefined): boolean {
   return Boolean(
     route &&
@@ -76,15 +92,27 @@ export function isLazyCatalogControlRoute(route: ConnectorRoute | undefined): bo
   );
 }
 
+function rawCatalogToolNameLength(tool: ConnectorTool): number {
+  const resourceId = tool.route?.connectorId === "installed" ? tool.route.resourceId : undefined;
+  const prefix = resourceId ? uniquifyInstalledToolName(resourceId, "") : undefined;
+  return prefix && tool.name.startsWith(prefix)
+    ? tool.name.length - prefix.length
+    : tool.name.length;
+}
+
 export function catalogEntries(tools: ConnectorTool[]): CatalogEntry[] {
   return tools
     .map((tool) => ({ id: catalogEntryId(tool), tool, group: catalogGroupOf(tool) }))
-    .filter(
-      ({ id, tool }) =>
+    .filter(({ id, tool }) => {
+      const rawLength = rawCatalogToolNameLength(tool);
+      return (
         id.length <= MAX_TOOL_ID_LENGTH &&
         tool.name.length > 0 &&
-        tool.name.length <= MAX_TOOL_NAME_LENGTH,
-    );
+        tool.name.length <= MAX_TOOL_ID_LENGTH &&
+        rawLength > 0 &&
+        rawLength <= MAX_TOOL_NAME_LENGTH
+      );
+    });
 }
 
 export function catalogGroupLabel(
@@ -101,8 +129,9 @@ export function catalogGroupLabel(
 export function searchCatalog(
   catalog: CatalogEntry[],
   args: Record<string, unknown>,
-  withSchemas = false,
+  schemas: boolean | "compact" = false,
 ): CatalogSearchResult {
+  const withSchemas = schemas === true;
   const entries = withSchemas ? catalog.filter(catalogSchemaFits) : catalog;
   // Source labels can differ only by case, so pick a source from the query as typed.
   const typedQuery = String(args.query ?? "")
@@ -164,7 +193,7 @@ export function searchCatalog(
   }
 
   const ranked = rankCatalogEntries(scoped, query, limit);
-  const hits = catalogSearchHits(ranked.hits, withSchemas);
+  const hits = catalogSearchHits(ranked.hits, schemas);
   if (withSchemas) return { tools: hits };
   if (hits.length > 0 && ranked.complete) return { tools: hits };
   return {
@@ -174,14 +203,29 @@ export function searchCatalog(
   };
 }
 
-function catalogSearchHits(entries: CatalogEntry[], withSchemas: boolean): CatalogSearchHit[] {
-  return entries.map(({ id, tool }) => ({
-    id,
-    name: tool.name,
-    description: tool.description.slice(0, MAX_DESCRIPTION_LENGTH),
-    readOnly: tool.readOnly === true,
-    ...(withSchemas ? { inputSchema: tool.inputSchema } : {}),
-  }));
+function catalogSearchHits(
+  entries: CatalogEntry[],
+  schemas: boolean | "compact",
+): CatalogSearchHit[] {
+  // Save a model round trip for common calls without filling context on large catalogs.
+  let remaining = 4096;
+  return entries.map(({ id, tool }) => {
+    const hit: CatalogSearchHit = {
+      id,
+      name: tool.name,
+      description: tool.description.slice(0, MAX_DESCRIPTION_LENGTH),
+      readOnly: tool.readOnly === true,
+    };
+    if (schemas === true) hit.inputSchema = tool.inputSchema;
+    if (schemas === "compact") {
+      const bytes = Buffer.byteLength(JSON.stringify(tool.inputSchema));
+      if (bytes <= remaining) {
+        hit.inputSchema = tool.inputSchema;
+        remaining -= bytes;
+      }
+    }
+    return hit;
+  });
 }
 
 /** The best `limit` entries for a query; `complete` when they match every query word. */
@@ -318,7 +362,17 @@ export function resolveCatalogCall(
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new Error("Tool arguments must be an object");
   }
-  const parsed = parseConnectorToolArgs(entry.tool.inputSchema, args as Record<string, unknown>);
+  const schema = entry.tool.inputSchema;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseConnectorToolArgs(schema, args as Record<string, unknown>);
+  } catch {
+    // Only arguments that fail as sent are coerced, so a valid call is never altered.
+    parsed = parseConnectorToolArgs(
+      schema,
+      coerceToolArgs(schema, args) as Record<string, unknown>,
+    );
+  }
   return {
     tool: entry.tool,
     call: {
@@ -328,6 +382,114 @@ export function resolveCatalogCall(
       route: entry.tool.route,
     },
   };
+}
+
+type JsonObject = Record<string, unknown>;
+
+const isObject = (value: unknown): value is JsonObject =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+function schemaTypes(schema: JsonObject): string[] {
+  return [schema.type].flat().filter((type): type is string => typeof type === "string");
+}
+
+function resolveLocalRef(root: JsonObject, ref: string): unknown {
+  if (!ref.startsWith("#/")) return undefined;
+  // Decode before splitting, as hoistPointerRefs does for the validator.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(ref.slice(2));
+  } catch {
+    return undefined;
+  }
+  let node: unknown = root;
+  for (const raw of decoded.split("/")) {
+    const segment = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (!isObject(node) || !Object.hasOwn(node, segment)) return undefined;
+    node = node[segment];
+  }
+  return node;
+}
+
+const PLAIN_INTEGER = /^-?\d+$/;
+const PLAIN_NUMBER = /^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+/** A JSON number past these bounds was already rounded or prints in exponent form. */
+const printsExactly = (value: number) =>
+  Number.isSafeInteger(value) ||
+  (Number.isFinite(value) && !Number.isInteger(value) && Math.abs(value) < 1e21);
+
+/** Models often send an id as a number where the schema says string (or `"5"` for an integer).
+ * Convert only those unambiguous scalar mismatches, following properties, items, local refs and
+ * unions; anything else is left for validation to reject. Applied to model-supplied arguments
+ * only: stored arguments stay strictly validated. */
+export function coerceToolArgs(
+  schema: JsonObject,
+  value: unknown,
+  root: JsonObject = schema,
+  depth = 0,
+  // Shared across one pass: self-referencing unions would otherwise branch exponentially.
+  budget = { calls: 10_000 },
+): unknown {
+  if (depth > 32 || --budget.calls < 0) return value;
+  if (typeof schema.$ref === "string") {
+    const target = resolveLocalRef(root, schema.$ref);
+    return isObject(target) ? coerceToolArgs(target, value, root, depth + 1, budget) : value;
+  }
+  const union = schema.anyOf ?? schema.oneOf;
+  if (Array.isArray(union)) {
+    const alternatives = union.filter(isObject);
+    const matches = (alt: JsonObject) => {
+      const types = schemaTypes(alt);
+      return (
+        (types.includes("string") && typeof value === "string") ||
+        (types.includes("number") && typeof value === "number") ||
+        (types.includes("integer") && Number.isInteger(value)) ||
+        (types.includes("boolean") && typeof value === "boolean")
+      );
+    };
+    if (alternatives.some(matches)) return value;
+    for (const alt of alternatives) {
+      const coerced = coerceToolArgs(alt, value, root, depth + 1, budget);
+      if (coerced !== value) return coerced;
+    }
+    return value;
+  }
+  const types = schemaTypes(schema);
+  if (typeof value === "number" || typeof value === "boolean") {
+    const exact = typeof value === "boolean" || printsExactly(value);
+    return exact && types.includes("string") && !types.includes(typeof value)
+      ? String(value)
+      : value;
+  }
+  if (typeof value === "string") {
+    if (types.includes("string")) return value;
+    const text = value.trim();
+    if (types.includes("boolean") && (text === "true" || text === "false")) return text === "true";
+    const asNumber = PLAIN_NUMBER.test(text) ? Number(text) : Number.NaN;
+    if (types.includes("integer") && PLAIN_INTEGER.test(text) && Number.isSafeInteger(asNumber)) {
+      return asNumber;
+    }
+    if (types.includes("number") && printsExactly(asNumber)) return asNumber;
+    return value;
+  }
+  if (Array.isArray(value) && isObject(schema.items)) {
+    const items = schema.items;
+    return value.map((item) => coerceToolArgs(items, item, root, depth + 1, budget));
+  }
+  if (isObject(value) && isObject(schema.properties)) {
+    const properties = schema.properties;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => {
+        const property = Object.hasOwn(properties, key) ? properties[key] : undefined;
+        return [
+          key,
+          isObject(property) ? coerceToolArgs(property, entry, root, depth + 1, budget) : entry,
+        ];
+      }),
+    );
+  }
+  return value;
 }
 
 export function parseConnectorToolArgs(
@@ -441,7 +603,14 @@ export async function* executeLazyCatalogControl(
   executeResolved: (resolved: ConnectorCall) => AsyncIterable<ConnectorEvent>,
 ): AsyncIterable<ConnectorEvent> {
   if (call.route?.toolName === CATALOG_SEARCH) {
-    yield { type: "result", data: searchCatalog(entries, call.args, call.withCatalogSchemas) };
+    yield {
+      type: "result",
+      data: searchCatalog(
+        entries,
+        call.args,
+        call.withCatalogSchemas || (call.route.inlineCatalogSchemas ? "compact" : false),
+      ),
+    };
     return;
   }
   if (call.route?.toolName === CATALOG_LOAD) {
@@ -451,7 +620,7 @@ export async function* executeLazyCatalogControl(
       data: {
         id: call.withCatalogSchemas ? entry.id : call.args.id,
         name: entry.tool.name,
-        description: entry.tool.description.slice(0, MAX_DESCRIPTION_LENGTH),
+        description: entry.tool.description.slice(0, MAX_LOADED_DESCRIPTION_LENGTH),
         inputSchema: entry.tool.inputSchema,
         readOnly: entry.tool.readOnly === true,
       },
@@ -466,13 +635,53 @@ export function uniquifyInstalledToolName(installId: string, toolName: string): 
   return `installed__${installId}__${toolName}`;
 }
 
-/** Prefix only when the same exposed name appears on more than one install. */
-export function disambiguateInstalledToolNames(tools: ConnectorTool[]): ConnectorTool[] {
+/** A saved qualified name still designates its own install when a collision disappears. */
+export function resolveInstalledAlias(call: ConnectorCall, entries: CatalogEntry[]) {
+  const entry = entries.find(({ tool }) => {
+    if (tool.name === call.tool) return true;
+    const id = tool.route?.resourceId;
+    return (
+      id &&
+      !tool.name.startsWith("installed__") &&
+      uniquifyInstalledToolName(id, tool.name) === call.tool
+    );
+  });
+  if (!entry) return undefined;
+  const resolved = resolveCatalogCall(
+    { ...call, args: { id: entry.id, arguments: call.args } },
+    entries,
+  );
+  // Check approval rules under both the current name and the one the watch saved.
+  if (resolved.tool.name !== call.tool)
+    resolved.tool = { ...resolved.tool, previousName: call.tool };
+  return resolved;
+}
+
+/**
+ * Prefix a name that appears on more than one install, shares a built-in's name, or already
+ * looks prefixed, so every surface uses the same name and no server can imitate a built-in or
+ * another install's alias to share its approval rules.
+ */
+export function disambiguateInstalledToolNames(
+  tools: ConnectorTool[],
+  reservedNames?: ReadonlySet<string>,
+): ConnectorTool[] {
   const counts = new Map<string, number>();
-  for (const tool of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+  for (const tool of tools) {
+    const key = tool.name.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const reservedLower = reservedNames
+    ? new Set([...reservedNames].map((name) => name.toLowerCase()))
+    : undefined;
   return tools.map((tool) => {
     const resourceId = tool.route?.resourceId;
-    if (!resourceId || (counts.get(tool.name) ?? 0) < 2) return tool;
+    const lower = tool.name.toLowerCase();
+    const needsPrefix =
+      (counts.get(lower) ?? 0) > 1 ||
+      Boolean(reservedLower?.has(lower)) ||
+      lower.startsWith("installed__");
+    if (!resourceId || !needsPrefix) return tool;
     return { ...tool, name: uniquifyInstalledToolName(resourceId, tool.name) };
   });
 }

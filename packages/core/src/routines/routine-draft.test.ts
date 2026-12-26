@@ -43,8 +43,7 @@ describe("routineComputerUpdate", () => {
     });
   });
 
-  it("sends nothing where the server would refuse it or never offered it", () => {
-    expect(routineComputerUpdate(on, next({ prompt: "Other", eventTriggered: true }))).toEqual({});
+  it("sends nothing when the server never offered it", () => {
     expect(
       routineComputerUpdate({ ...on, useComputer: undefined }, next({ useComputer: true })),
     ).toEqual({});
@@ -91,6 +90,61 @@ describe("routine end in an editor", () => {
     expect(
       routineCopy(routine, "Deals (copy)", Date.parse("2026-12-01T00:00:00.000Z")),
     ).toMatchObject({ endsAt: null, active: false });
+  });
+
+  it("drops creator-only inbound triggers when copying another member's routine", () => {
+    const shared = {
+      ...routine,
+      editable: false,
+      webhookEnabled: true,
+      githubEnabled: true,
+      emailSenders: "owner" as const,
+      messageProvider: "slack",
+    };
+    expect(
+      routineCopy(shared, "Deals (copy)", Date.parse("2026-11-29T00:00:00.000Z")),
+    ).toMatchObject({
+      name: "Deals (copy)",
+      active: false,
+      crons: routine.crons,
+      webhookEnabled: false,
+      githubEnabled: false,
+      emailSenders: null,
+      messageProvider: "slack",
+    });
+    expect(
+      routineCopy(
+        { ...shared, editable: false, canUseInboundTriggers: true },
+        "Deals (copy)",
+        Date.parse("2026-11-29T00:00:00.000Z"),
+      ),
+    ).toMatchObject({
+      webhookEnabled: true,
+      githubEnabled: true,
+      emailSenders: "owner",
+    });
+    expect(
+      routineCopy(
+        { ...shared, editable: true, canUseInboundTriggers: false },
+        "Deals (copy)",
+        Date.parse("2026-11-29T00:00:00.000Z"),
+      ),
+    ).toMatchObject({
+      webhookEnabled: false,
+      githubEnabled: false,
+      emailSenders: null,
+    });
+    expect(
+      routineCopy(
+        { ...shared, editable: true },
+        "Deals (copy)",
+        Date.parse("2026-11-29T00:00:00.000Z"),
+      ),
+    ).toMatchObject({
+      webhookEnabled: true,
+      githubEnabled: true,
+      emailSenders: "owner",
+    });
   });
 
   it("suggests a week ahead, or the next run when that comes later", () => {
