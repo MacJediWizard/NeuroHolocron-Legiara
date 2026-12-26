@@ -21,7 +21,7 @@ export function BrandLogo() {
         height={152}
         className="hidden rounded-3xl motion-reduce:block"
       />
-      <p className="mt-3 text-sm text-muted-foreground">
+      <p className="mt-3 text-body text-muted-foreground">
         <Trans>by MacJediWizard</Trans>
       </p>
     </>
