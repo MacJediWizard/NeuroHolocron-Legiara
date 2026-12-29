@@ -77,6 +77,8 @@ const FIXTURES = {
   "packages/adapters/src/routines/release-watch.test.ts": [
     [/\bowner elie222 repo rakazo\b/g, `owner ${OWNER} repo ${REPO}`],
   ],
+  // The default bot carries the brand name, and its export file is named after it.
+  "apps/web/e2e/golden.spec.ts": [[/(?<=\/)rakazo(?=-export\\\.json\/)/g, name]],
   "apps/web/src/pages/model-settings/ModelRoleSettings.test.tsx": [
     [/"ChatRakazo credits"/g, `"Chat${NAME} credits"`],
   ],
