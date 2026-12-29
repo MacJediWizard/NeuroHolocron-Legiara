@@ -4,7 +4,7 @@ appId: com.legiara.app
 - launchApp:
     stopApp: true
 - extendedWaitUntil:
-    visible: "Account|Settings|Sign up for Legiara|Sign in to Legiara"
+    visible: "Account|Settings|Create your account|Sign in to Legiara"
     timeout: 40000
 - runFlow:
     when:
@@ -18,5 +18,5 @@ appId: com.legiara.app
           timeout: 30000
       - tapOn: "Sign out"
 - extendedWaitUntil:
-    visible: "Sign up for Legiara|Sign in to Legiara"
+    visible: "Create your account|Sign in to Legiara"
     timeout: 20000
