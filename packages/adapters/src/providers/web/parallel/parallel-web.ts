@@ -43,6 +43,9 @@ export type ParallelWebOptions = RemoteTransportDependencies & {
 };
 
 /** Optional MCP backend for the existing builtin web tools; keyless unless PARALLEL_API_KEY is set. */
+/** Parallel's list price for one search on its higher-accuracy tiers, with an API key. */
+const SEARCH_COST_USD = 0.005;
+
 export class ParallelWebProvider implements WebProvider {
   private readonly apiKey = process.env.PARALLEL_API_KEY?.trim();
 
@@ -53,7 +56,14 @@ export class ParallelWebProvider implements WebProvider {
       id: "parallel",
       contractVersion: "1",
       adapterVersion: "0.1.0",
-      capabilities: { search: true, fetch: true, keyless: true, native: false, readability: true },
+      capabilities: {
+        search: true,
+        fetch: true,
+        keyless: true,
+        native: false,
+        readability: true,
+        ...(this.apiKey ? { searchCostUsd: SEARCH_COST_USD } : {}),
+      },
     };
   }
 
@@ -70,6 +80,7 @@ export class ParallelWebProvider implements WebProvider {
       signal,
       clampMaxResults(request.maxResults),
     );
+    if (this.apiKey) request.reportCostUsd?.(SEARCH_COST_USD);
     return response.results
       .filter((page) => publicPageUrl(page.url) !== undefined)
       .slice(0, clampMaxResults(request.maxResults))

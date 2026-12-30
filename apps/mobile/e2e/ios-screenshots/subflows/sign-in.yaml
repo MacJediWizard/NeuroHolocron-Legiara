@@ -3,7 +3,7 @@ appId: com.legiara.app
 - runFlow: launch-app.yaml
 - runFlow:
     when:
-      visible: "Sign up for Legiara"
+      visible: "Create your account"
     commands:
       - tapOn: "Sign in"
 - extendedWaitUntil:
