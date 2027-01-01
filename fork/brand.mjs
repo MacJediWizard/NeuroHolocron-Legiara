@@ -111,16 +111,16 @@ const PATCHES = {
       'import { signInProviders } from "@rakazo/contracts";',
     ],
     [
-      'import { Button, Field, FieldGroup, FieldLabel, Input, Label, LogoAvatar } from "@rakazo/ui-web";',
-      'import { Button, Field, FieldGroup, FieldLabel, Input, Label } from "@rakazo/ui-web";',
+      /, LogoAvatar \} from "@rakazo\/ui-web";/,
+      ' } from "@rakazo/ui-web";',
     ],
     [
       '<LogoAvatar\n              size={74}\n              avatarValue={BOT_COLOR_LIST.find((color) => color.id === "orange")?.hex}\n              motion={false}\n            />',
       "<BrandLogo />",
     ],
     [
-      'from "../../lib/query/user-error";\nimport { PasswordResetUnavailable }',
-      'from "../../lib/query/user-error";\nimport { BrandLogo } from "./BrandLogo";\nimport { PasswordResetUnavailable }',
+      /from "\.\.\/\.\.\/lib\/query\/user-error";\n(?!import \{ BrandLogo \})/,
+      'from "../../lib/query/user-error";\nimport { BrandLogo } from "./BrandLogo";\n',
     ],
   ],
   "apps/desktop/package.json": [
