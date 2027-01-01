@@ -4,7 +4,11 @@ import {
   discoverOAuthProtectedResourceMetadata,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SseError } from "@modelcontextprotocol/sdk/client/sse.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { isLocalhostOrLoopbackIp } from "@rakazo/contracts";
 import { mcpOAuthIssuerHint } from "@rakazo/core";
@@ -31,9 +35,14 @@ import { mcpBearerHeader, oauthMaterialSecrets } from "./mcp-oauth-secrets.js";
 
 const OAUTH_INSPECT_TIMEOUT_MS = 5_000;
 
-/** Parse or schema errors thrown by the MCP SDK when reading an upstream 2xx response body. */
+/** Parse, schema or non-MCP transport errors thrown by the MCP SDK when reading an upstream 2xx response. */
 function isUpstreamResponseParseError(error: unknown): boolean {
-  if (error instanceof SyntaxError) return true;
+  if (
+    error instanceof SyntaxError ||
+    error instanceof StreamableHTTPError ||
+    error instanceof SseError
+  )
+    return true;
   return (
     error instanceof Error &&
     error.name === "ZodError" &&
@@ -264,6 +273,29 @@ export async function startRemoteAuthorization(
   }
   if (!authorizationStarted() && !(await provider.tokens()))
     await startAdvertisedAuthorization(provider, endpoint, baseFetch);
+}
+
+/** What a token request sets for itself: the client's own credentials and a form body. */
+const TOKEN_REQUEST_OWN_HEADERS = new Set([
+  "accept",
+  "authorization",
+  "content-length",
+  "content-type",
+]);
+
+/**
+ * A server's static headers for its token endpoint, which an access proxy in front of the server
+ * checks too, without those the token request sets for itself. They belong to the endpoint they are
+ * stored with, so there are none for any other.
+ */
+export function tokenRequestHeaders(
+  { headers }: OAuthMaterial,
+  forStoredEndpoint: boolean,
+): Record<string, string> | undefined {
+  if (!headers || !forStoredEndpoint) return undefined;
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !TOKEN_REQUEST_OWN_HEADERS.has(name.toLowerCase())),
+  );
 }
 
 /** A stdio server's static env is never sent anywhere; only its secrets matter for redaction. */
