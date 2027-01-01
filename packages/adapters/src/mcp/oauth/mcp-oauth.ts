@@ -7,7 +7,7 @@ import type { RpcInput, RpcOutput } from "@rakazo/contracts";
 import { mcpOAuthStatePrefix } from "@rakazo/contracts";
 import { GOOGLE_MCP_ENDPOINTS, normalizeMcpEndpoint } from "@rakazo/core";
 import type { Prisma, PrismaClient } from "@rakazo/db";
-import { mcpServerIn, runAsSystem, serverSecretIn } from "@rakazo/db";
+import { mcpServerIn, runAsSystem, runAsTenant, serverSecretIn } from "@rakazo/db";
 import { bestEffort, getLogger } from "@rakazo/logging";
 import type { PersonalServer } from "./mcp-oauth-reuse.js";
 import { reusableClient } from "./mcp-oauth-reuse.js";
@@ -51,6 +51,7 @@ import {
   inspectOAuthRequirements,
   oauthFetch,
   startRemoteAuthorization,
+  tokenRequestHeaders,
   withoutRequestCredentials,
 } from "./mcp-oauth-network.js";
 import type { ProviderOptions } from "./mcp-oauth-provider.js";
@@ -553,9 +554,11 @@ export class McpOAuthBroker {
     const networkFetch = oauthFetch(
       pending.endpoint,
       this.network,
-      // Only for redacting errors: the exchange sends the client secret, but none of
-      // the server's static headers.
-      { oauth: { clientInformation: pending.provider.clientInformation() } },
+      // Static headers only reach the server's own origin, so not the one a server moved from.
+      {
+        headers: tokenRequestHeaders(stored.material, current.endpoint === pending.endpoint),
+        oauth: { clientInformation: pending.provider.clientInformation() },
+      },
       this.allowPrivateEndpoint,
       this.defaultClientSecrets(),
     );
@@ -699,29 +702,24 @@ export class McpOAuthBroker {
       server.id,
       loaded.material,
       (material, storedGrantKey) =>
-        this.replaceMaterial(server.id, material, context, {
-          expectedEndpoint: endpoint,
-          onPersisted: options.onPersisted,
-          storedGrantKey,
-        }),
+        runAsTenant(context, () =>
+          this.replaceMaterial(server.id, material, context, {
+            expectedEndpoint: endpoint,
+            onPersisted: options.onPersisted,
+            storedGrantKey,
+          }),
+        ),
       {
-        ...(target
-          ? {
-              // The refresh writes its secret inside the lock transaction, so the change
-              // notification waits for that pooled connection to come back.
-              refresh: (held: string) =>
-                holdSecretNotifications(() =>
-                  this.refreshGrant(
-                    server.id,
-                    endpoint,
-                    target,
-                    context,
-                    held,
-                    options.onPersisted,
-                  ),
-                ),
-            }
-          : {}),
+        // The refresh writes its secret inside the lock transaction, so the change
+        // notification waits for that pooled connection to come back.
+        ...(target && {
+          refresh: (held: string) =>
+            runAsTenant(context, () =>
+              holdSecretNotifications(() =>
+                this.refreshGrant(server.id, endpoint, target, context, held, options.onPersisted),
+              ),
+            ),
+        }),
         allowPrivateEndpoint: this.allowPrivateEndpoint,
         mcpEndpoint: endpoint,
         ...options,
@@ -744,15 +742,9 @@ export class McpOAuthBroker {
     held: string,
     onPersisted?: ProviderOptions["onPersisted"],
   ): Promise<TokenGrant> {
-    // Resolve the network and the defaults before taking a connection for the lock.
+    // Resolve the defaults before taking a connection for the lock.
     const defaultClients = await this.defaultClients.load();
-    const network = oauthFetch(
-      target,
-      this.network,
-      {},
-      this.allowPrivateEndpoint,
-      this.defaultClientSecrets(),
-    );
+    let network: ReturnType<typeof oauthFetch> | undefined;
     let stored: { id: string; ciphertext: string } | undefined;
     let rotated: { material: OAuthMaterial; grant: TokenGrant; spent: string | null } | undefined;
     try {
@@ -778,6 +770,14 @@ export class McpOAuthBroker {
                     ? { id: snapshot.secret.id, ref: snapshot.secret.ciphertext, material }
                     : undefined,
                 };
+              // Headers saved since this process loaded its copy are in the locked one.
+              network = oauthFetch(
+                target,
+                this.network,
+                { headers: tokenRequestHeaders(material, Boolean(endpoint)) },
+                this.allowPrivateEndpoint,
+                this.defaultClientSecrets(),
+              );
               let grant: TokenGrant;
               try {
                 grant = {
@@ -837,7 +837,7 @@ export class McpOAuthBroker {
         return observed ?? rotated.grant;
       }
     } finally {
-      await network.close();
+      await network?.close();
     }
   }
 

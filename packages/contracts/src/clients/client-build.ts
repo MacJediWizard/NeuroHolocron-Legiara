@@ -29,6 +29,7 @@ export const ANDROID_APK_URL =
 export const ANDROID_APP_STORE_URL =
   "https://play.google.com/store/apps/details?id=com.legiara.app";
 export const CHANGELOG_URL = "https://legiara.com/changelog/";
+export const DOWNLOAD_URL = "https://legiara.com/download/";
 export const FEEDBACK_ISSUE_URL =
   "https://github.com/macjediwizard/neuroholocron-legiara/issues/new";
 export const SUPPORT_EMAIL = "support@legiara.com";
