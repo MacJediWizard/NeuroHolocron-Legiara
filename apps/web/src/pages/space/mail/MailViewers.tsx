@@ -380,6 +380,7 @@ export function ComposeMailDialog({
                     value: m.id,
                     label: `${m.displayName} (${m.address})`,
                   }))}
+                  disabled={sendSave.pending}
                 />
               </Field>
             ) : null}
@@ -390,6 +391,7 @@ export function ComposeMailDialog({
               <Input
                 id={`${fieldId}-to`}
                 value={toRaw}
+                readOnly={sendSave.pending}
                 onChange={(event) => setToRaw(event.target.value)}
                 placeholder="name@example.com"
                 required
@@ -402,6 +404,7 @@ export function ComposeMailDialog({
               <Input
                 id={`${fieldId}-cc`}
                 value={ccRaw}
+                readOnly={sendSave.pending}
                 onChange={(event) => setCcRaw(event.target.value)}
                 placeholder={t`Optional`}
               />
@@ -413,6 +416,7 @@ export function ComposeMailDialog({
               <Input
                 id={`${fieldId}-subject`}
                 value={subject}
+                readOnly={sendSave.pending}
                 onChange={(event) => setSubject(event.target.value)}
                 required
               />
@@ -425,6 +429,7 @@ export function ComposeMailDialog({
                 id={`${fieldId}-message`}
                 rows={6}
                 value={text}
+                readOnly={sendSave.pending}
                 onChange={(event) => setText(event.target.value)}
                 required
               />

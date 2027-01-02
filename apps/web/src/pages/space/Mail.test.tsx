@@ -558,6 +558,41 @@ it("sends to the address inside a pasted name and address", async () => {
   });
 });
 
+it("holds the new email as typed until the send ends", async () => {
+  const held = deferred<unknown>();
+  api.mail.send.mockReturnValueOnce(held.promise);
+  const mailbox = { provider: "bot", displayName: "Reports", unreadCount: 0 };
+  api.mail.mailboxes.mockResolvedValue([
+    { ...mailbox, id: "mailbox-1", address: "bot@example.com" },
+    { ...mailbox, id: "mailbox-2", address: "other@example.com" },
+  ]);
+  await renderMail();
+  await click(() => container.querySelector('button[aria-label="Compose"]'));
+  await onScreen(() => document.body.querySelector('input[placeholder="name@example.com"]'));
+  const from = () => document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[id]')!;
+  const fields = () => [
+    ...document.body.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      '[role="dialog"] input:not([aria-hidden]), [role="dialog"] textarea',
+    ),
+  ];
+  const typed = ["jane@example.com", "", "Plan", "Draft attached."];
+  act(() => {
+    for (const [index, field] of fields().entries()) typeInto(field, typed[index]!);
+  });
+  await act(async () =>
+    document.body.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit(),
+  );
+
+  expect(fields().map((field) => field.readOnly)).toEqual([true, true, true, true]);
+  expect(from().disabled).toBe(true);
+
+  await act(async () => held.reject(new Error("offline")));
+  await settle();
+  expect(fields().map((field) => field.readOnly)).toEqual([false, false, false, false]);
+  expect(from().disabled).toBe(false);
+  expect(fields().map((field) => field.value)).toEqual(typed);
+});
+
 it("keeps reply text typed while the reply is sending", async () => {
   const held = deferred<unknown>();
   api.mail.send.mockReturnValueOnce(held.promise);
