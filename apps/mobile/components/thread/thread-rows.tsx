@@ -21,12 +21,16 @@ import { callClock } from "../../lib/calls/call-session";
 import { useUiLocale } from "../../lib/i18n/i18n";
 import type { UserBubble } from "../../lib/messages/user-bubble";
 import { threadHeaderFloats } from "../../lib/thread/scroll/thread-edges";
+import type { SendAttempt } from "../../lib/thread/send/thread-feedback";
 import { previewMessageText } from "../../lib/thread/thread-message-text";
 import type { useThreadTranscript } from "../../lib/thread/thread-transcript";
 import { VoiceChatCard } from "../calls/VoiceChatCard";
+import { FailedSendBubble } from "./failed-send-bubble";
 import { hasSenderLabelContent } from "./message-bubble";
 import type { MessageRowActions } from "./message-row";
 import { MessageRow } from "./message-row";
+import { ThreadWorkingFooter } from "./thread-list-controls";
+import type { ThreadListItem, ThreadWorkingItem } from "./thread-message-list";
 import { TimeSeparator } from "./time-separator";
 import { UnreadDivider } from "./unread-divider";
 
@@ -129,6 +133,11 @@ export function useThreadRows({
   markedUnreadMessageId,
   highlightedMessageId,
   selectedIds,
+  unsentSends,
+  working,
+  needsModel,
+  onRetrySend,
+  onDeleteSend,
 }: {
   receipts?: ReadonlyMap<string, React.ReactNode[]>;
   snap: MobileSnapshot | null;
@@ -154,6 +163,11 @@ export function useThreadRows({
   highlightedMessageId: string | null;
   /** The messages chosen to copy together; null while not choosing. */
   selectedIds: ReadonlySet<string> | null;
+  unsentSends: readonly SendAttempt[];
+  working: Omit<ThreadWorkingItem, "kind"> | null;
+  needsModel?: boolean;
+  onRetrySend?: (attempt: SendAttempt) => void;
+  onDeleteSend: (attempt: SendAttempt) => void;
 }) {
   const { t } = useLingui();
   const locale = useUiLocale();
@@ -210,7 +224,7 @@ export function useThreadRows({
   const prevContinuedSenderIds = useRef<ReadonlySet<string>>(new Set());
   // Group calls in chronological reading order (oldest at top, newest at bottom).
   const { liveItems, continuedSenderIds } = useMemo(() => {
-    const retainedItems = visibleStreamingTail.length
+    const messageItems = visibleStreamingTail.length
       ? [
           ...settledItems,
           ...visibleStreamingTail.map(
@@ -223,16 +237,19 @@ export function useThreadRows({
       : settledItems;
     const nextContinued = retainSet(
       prevContinuedSenderIds.current,
-      continuedSenderMessageIds(
-        retainedItems,
-        separatorIds,
-        unreadDividerId,
-        hasSenderLabelContent,
-      ),
+      continuedSenderMessageIds(messageItems, separatorIds, unreadDividerId, hasSenderLabelContent),
     );
     prevContinuedSenderIds.current = nextContinued;
-    return { liveItems: retainedItems, continuedSenderIds: nextContinued };
-  }, [settledItems, visibleStreamingTail, separatorIds, unreadDividerId]);
+    const items: ThreadListItem[] =
+      unsentSends.length || working
+        ? [
+            ...messageItems,
+            ...unsentSends.map((attempt): ThreadListItem => ({ kind: "unsentSend", attempt })),
+            ...(working ? [{ kind: "working" as const, ...working }] : []),
+          ]
+        : messageItems;
+    return { liveItems: items, continuedSenderIds: nextContinued };
+  }, [settledItems, visibleStreamingTail, separatorIds, unreadDividerId, unsentSends, working]);
   // Reply targets are always settled messages; avoid rebuilding the Map on every streamed token.
   const messagesById = useMemo(
     () => new Map(settled.map((message) => [message.id, message])),
@@ -380,40 +397,35 @@ export function useThreadRows({
     ],
   );
 
-  const firstVisibleMessageId = visibleMessages[0]?.id;
-  const renderItemImplRef = useRef(
-    ({ item }: LegendListRenderItemProps<ThreadItem<MobileMessage>>) =>
-      item.kind === "voiceChat" ? (
-        <View
-          style={[
-            rowStyles.row,
-            threadHeaderFloats() && item.messages[0]?.id === firstVisibleMessageId
-              ? { marginTop: 0 }
-              : undefined,
-          ]}
-        >
-          {item.messages[0] && separatorIds.has(item.messages[0].id) ? (
-            <TimeSeparator createdAt={item.messages[0].createdAt} />
-          ) : null}
-          {voiceChatHoldsMessage(item, unreadDividerId) ? (
-            <UnreadDivider
-              afterSeparator={Boolean(item.messages[0] && separatorIds.has(item.messages[0].id))}
-            />
-          ) : null}
-          <VoiceChatCard
-            callClock={callClock}
-            group={item}
-            selectedIds={selectedIds}
-            onToggleSelection={rowActions.toggleSelection}
-            onStartSelection={rowActions.startSelection}
-          />
-        </View>
-      ) : (
-        renderMessageRow(item.message)
-      ),
+  const renderUnsentSend = useCallback(
+    (attempt: SendAttempt) => (
+      <FailedSendBubble
+        key={attempt.clientNonce}
+        attempt={attempt}
+        needsModel={needsModel}
+        onRetry={onRetrySend ? () => onRetrySend(attempt) : undefined}
+        onDelete={() => onDeleteSend(attempt)}
+        userBubble={userBubble}
+      />
+    ),
+    [needsModel, onRetrySend, onDeleteSend, userBubble],
   );
-  renderItemImplRef.current = ({ item }: LegendListRenderItemProps<ThreadItem<MobileMessage>>) =>
-    item.kind === "voiceChat" ? (
+  const failedSendBubbles = useMemo(
+    () => unsentSends.map(renderUnsentSend),
+    [unsentSends, renderUnsentSend],
+  );
+
+  const workingFooterNode = working ? (
+    <ThreadWorkingFooter bots={working.bots} atBottom={working.atBottom} label={working.label} />
+  ) : null;
+
+  const firstVisibleMessageId = visibleMessages[0]?.id;
+  const renderListItem = ({ item }: LegendListRenderItemProps<ThreadListItem>) =>
+    item.kind === "unsentSend" ? (
+      renderUnsentSend(item.attempt)
+    ) : item.kind === "working" ? (
+      <ThreadWorkingFooter bots={item.bots} atBottom={item.atBottom} label={item.label} />
+    ) : item.kind === "voiceChat" ? (
       <View
         style={[
           rowStyles.row,
@@ -441,9 +453,11 @@ export function useThreadRows({
     ) : (
       renderMessageRow(item.message)
     );
+  const renderItemImplRef = useRef(renderListItem);
+  renderItemImplRef.current = renderListItem;
 
   const renderItem = useCallback(
-    (info: LegendListRenderItemProps<ThreadItem<MobileMessage>>) => renderItemImplRef.current(info),
+    (info: LegendListRenderItemProps<ThreadListItem>) => renderItemImplRef.current(info),
     [],
   );
 
@@ -521,5 +535,12 @@ export function useThreadRows({
     ],
   );
 
-  return { liveItems, renderMessageRow, renderItem, listExtraData };
+  return {
+    liveItems,
+    failedSendBubbles,
+    workingFooterNode,
+    renderMessageRow,
+    renderItem,
+    listExtraData,
+  };
 }

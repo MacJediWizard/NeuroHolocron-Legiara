@@ -1,12 +1,17 @@
 // @vitest-environment ctrl-dom
 
-import type { ComponentProps, ReactNode } from "react";
+import type { LegendListRef } from "@legendapp/list/react-native";
+import type { ComponentProps, ReactElement, ReactNode } from "react";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import type { ScrollViewProps } from "react-native";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { threadColumnPadding } from "../../lib/thread/scroll/thread-edges";
 import type { ThreadListScroll } from "../../lib/thread/scroll/thread-list-scroll";
-import { ThreadMessageList } from "./thread-message-list";
+import { useThreadListScroll } from "../../lib/thread/scroll/thread-list-scroll";
+import { latestThreadRowKey } from "../../lib/thread/scroll/thread-scroll";
+import type { ThreadHistory } from "../../lib/thread/thread-history";
+import { buildThreadListKeyMap, ThreadMessageList } from "./thread-message-list";
 
 const native = vi.hoisted(() => ({
   os: "ios",
@@ -46,9 +51,13 @@ vi.mock("react-native", async () => {
   };
 });
 
-vi.mock("@rakazo/core", () => ({
+vi.mock("@rakazo/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@rakazo/core")>()),
   threadWindowMessages: (messages: unknown[]) => messages,
 }));
+
+vi.mock("react-native-keyboard-controller", () => ({ KeyboardController: {} }));
+vi.mock("react-native-reanimated", () => ({ useReducedMotion: () => false }));
 
 vi.mock("./thread-scroll-surface", () => ({
   ThreadScrollSurface: ({ children }: { children: ReactNode }) => children,
@@ -242,5 +251,200 @@ it("remounts the pinned list when re-jumping to the same message after dragging 
     ),
   );
   expect(native.scrollMounts).toBe(2);
+  await act(async () => root.unmount());
+});
+
+it.each([false, true])(
+  "leaves a reader at the top after an iOS status bar tap (own send followed: %s)",
+  async (ownSend) => {
+    vi.useFakeTimers();
+    const history = {
+      snap: { threadId: "thread-1" },
+      expandedHistoryThread: { current: null },
+      pinnedAroundRef: { current: null },
+      jumpScrollTarget: { current: null },
+      jumpAnchor: { current: { release: () => undefined } },
+      joinPinnedAfterLayout: { current: null },
+      loadingOlderContent: { current: false },
+    } as unknown as ThreadHistory;
+    let live!: ThreadListScroll;
+    function LiveList({ messageId }: { messageId: string }) {
+      live = useThreadListScroll({
+        history,
+        threadKey: "thread-1",
+        anchor: 0,
+        visibleBottomInset: 0,
+        latestRowKey: latestThreadRowKey(messageId),
+      });
+      return createElement(ThreadMessageList, listProps({ scroll: live }));
+    }
+    const list = () => native.legend as unknown as ScrollViewProps;
+    const atTop = {
+      nativeEvent: {
+        contentOffset: { x: 0, y: 0 },
+        contentSize: { width: 400, height: 1800 },
+        layoutMeasurement: { width: 400, height: 600 },
+      },
+    } as never;
+    const scrollToEnd = vi.fn();
+    const root = createRoot(container);
+    await act(async () => root.render(createElement(LiveList, { messageId: "m1" })));
+    live.list.current = { scrollToEnd } as unknown as LegendListRef;
+    await act(async () => {
+      list().onLayout?.({ nativeEvent: { layout: { height: 600 } } } as never);
+      list().onContentSizeChange?.(400, 1800);
+    });
+    if (ownSend) await act(async () => live.follow(live.behavior.current.onOwnSend()));
+    scrollToEnd.mockClear();
+
+    await act(async () => {
+      // iOS scrolls without a drag, then reports that it reached the top.
+      list().onScroll?.(atTop);
+      list().onScrollToTop?.(atTop);
+      vi.runAllTimers();
+    });
+    await act(async () => root.render(createElement(LiveList, { messageId: "m2" })));
+    await act(async () => list().onContentSizeChange?.(400, 1900));
+
+    expect(scrollToEnd).not.toHaveBeenCalled();
+    expect(live.state).toEqual({ detached: true, unread: true });
+    await act(async () => root.unmount());
+  },
+);
+
+it("keeps a used row mounted in its chat, not one a scroll dragged over", async () => {
+  type Touch = (event: { nativeEvent: { pageX: number; pageY: number } }) => void;
+  type Row = ReactElement<{
+    onTouchStart?: Touch;
+    onTouchEnd?: Touch;
+    onFocusCapture?: () => void;
+    onClickCapture?: () => void;
+  }>;
+  const liveItems = ["tapped", "scrolled", "focused", "clicked"].map((id) => ({
+    kind: "message",
+    message: { id, role: "bot" },
+  })) as unknown as ListProps["liveItems"];
+  const root = createRoot(container);
+  const renderItem = () => createElement("div");
+  const show = (threadKey: string) =>
+    act(async () =>
+      root.render(
+        createElement(ThreadMessageList, listProps({ threadKey, liveItems, renderItem })),
+      ),
+    );
+  const renderRow = (index: number) => {
+    const render = native.legend?.renderItem as (info: unknown) => Row;
+    return render({ item: liveItems[index], index });
+  };
+  const touch = (index: number, endY: number) =>
+    act(async () => {
+      const row = renderRow(index);
+      row.props.onTouchStart?.({ nativeEvent: { pageX: 40, pageY: 300 } });
+      row.props.onTouchEnd?.({ nativeEvent: { pageX: 40, pageY: endY } });
+    });
+
+  await show("thread-1");
+  await touch(0, 303);
+  await touch(1, 180);
+  await act(async () => renderRow(2).props.onFocusCapture?.());
+  await act(async () => renderRow(3).props.onClickCapture?.());
+  expect(native.legend?.alwaysRender).toEqual({ keys: ["tapped", "focused", "clicked"] });
+
+  await show("thread-2");
+  expect(native.legend?.alwaysRender).toEqual({ keys: [] });
+  await act(async () => root.unmount());
+});
+
+it("shares key and item type between an optimistic send and its echoed user message", async () => {
+  const unsent = {
+    kind: "unsentSend" as const,
+    attempt: { clientNonce: "nonce-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const echoed = {
+    kind: "message" as const,
+    message: { id: "msg-1", role: "user", clientNonce: "nonce-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const other = {
+    kind: "message" as const,
+    message: { id: "msg-2", role: "bot" },
+  } as unknown as ListProps["liveItems"][number];
+
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(createElement(ThreadMessageList, listProps({ liveItems: [other, unsent] }))),
+  );
+  const keyExtractorBefore = native.legend?.keyExtractor as (item: unknown) => string;
+  const itemTypeBefore = native.legend?.getItemType as (item: unknown) => string;
+  const keyBefore = keyExtractorBefore(unsent);
+  const typeBefore = itemTypeBefore(unsent);
+
+  await act(async () =>
+    root.render(createElement(ThreadMessageList, listProps({ liveItems: [other, echoed] }))),
+  );
+  const keyExtractorAfter = native.legend?.keyExtractor as (item: unknown) => string;
+  const itemTypeAfter = native.legend?.getItemType as (item: unknown) => string;
+  const keyAfter = keyExtractorAfter(echoed);
+  const typeAfter = itemTypeAfter(echoed);
+
+  expect(keyBefore).toBe("send:nonce-1");
+  expect(keyAfter).toBe(keyBefore);
+  expect(typeBefore).toBe("message:user");
+  expect(typeAfter).toBe(typeBefore);
+
+  // If an unsent attempt and a persisted message coexist with the same nonce, keys stay distinct.
+  const collisionKeys = buildThreadListKeyMap([echoed, unsent]);
+  expect(collisionKeys.get(unsent)).toBe("send:nonce-1");
+  expect(collisionKeys.get(echoed)).toBe("msg-1");
+  await act(async () => root.unmount());
+});
+
+it("shares key and item type across working indicator, streaming progress, and persisted bot reply", async () => {
+  const working = {
+    kind: "working" as const,
+    runId: "run-1",
+    bots: [{ id: "bot-1", color: "#f60" }],
+    label: "Thinking…",
+    atBottom: true,
+  } as unknown as ListProps["liveItems"][number];
+  const streaming = {
+    kind: "message" as const,
+    message: { id: "progress:run-1", role: "bot", runId: "run-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const persisted = {
+    kind: "message" as const,
+    message: { id: "msg-bot-1", role: "bot", runId: "run-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const secondPersisted = {
+    kind: "message" as const,
+    message: { id: "msg-bot-2", role: "bot", runId: "run-1" },
+  } as unknown as ListProps["liveItems"][number];
+
+  const root = createRoot(container);
+  const renderAndRead = async (
+    items: ListProps["liveItems"],
+    target: ListProps["liveItems"][number],
+  ) => {
+    await act(async () =>
+      root.render(createElement(ThreadMessageList, listProps({ liveItems: items }))),
+    );
+    const keyExtractor = native.legend?.keyExtractor as (item: unknown) => string;
+    const itemType = native.legend?.getItemType as (item: unknown) => string;
+    return { key: keyExtractor(target), type: itemType(target) };
+  };
+
+  const workingResult = await renderAndRead([working], working);
+  const streamingResult = await renderAndRead([streaming], streaming);
+  const persistedResult = await renderAndRead([persisted], persisted);
+
+  expect(workingResult).toEqual({ key: "run:run-1", type: "message:bot" });
+  expect(streamingResult).toEqual({ key: "run:run-1", type: "message:bot" });
+  expect(persistedResult).toEqual({ key: "run:run-1", type: "message:bot" });
+
+  // Multi-message runs keep the first persisted reply's key stable while giving follow-ups distinct keys.
+  const multiKeys = buildThreadListKeyMap([persisted, secondPersisted, streaming, working]);
+  expect(multiKeys.get(persisted)).toBe("run:run-1");
+  expect(multiKeys.get(secondPersisted)).toBe("msg-bot-2");
+  expect(multiKeys.get(streaming)).toBe("progress:run-1");
+  expect(multiKeys.get(working)).toBe("working:run-1");
   await act(async () => root.unmount());
 });

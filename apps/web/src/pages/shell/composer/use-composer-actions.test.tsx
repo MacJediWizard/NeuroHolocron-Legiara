@@ -625,6 +625,29 @@ it("uploads multiple attachments in parallel while preserving artifact order and
   );
 });
 
+it("uploads files too large to share a slow connection one after another", async () => {
+  const large = (name: string) => new File([new Uint8Array(4_000_000)], name);
+  const uploadA = deferred<{ id: string }>();
+  vi.mocked(uploadArtifactFile)
+    .mockReturnValueOnce(uploadA.promise)
+    .mockResolvedValue({ id: "artifact-b" });
+  rpc.threads.send.mockResolvedValue({ runId: "run-1", taskId: "task-1" });
+  act(() => void latest.onAttachmentPick([large("a.pdf"), large("b.pdf")]));
+
+  let sent!: Promise<boolean>;
+  act(() => {
+    sent = latest.sendMessage("two large files", [], "nonce-large");
+  });
+  await flush();
+  expect(uploadArtifactFile).toHaveBeenCalledTimes(1);
+  uploadA.resolve({ id: "artifact-a" });
+  await act(async () => expect(await sent).toBe(true));
+
+  expect(rpc.threads.send).toHaveBeenCalledWith(
+    expect.objectContaining({ artifactIds: ["artifact-a", "artifact-b"] }),
+  );
+});
+
 function replyCandidate(id: string): ThreadMessage {
   return { id, role: "user", blocks: [] } as unknown as ThreadMessage;
 }

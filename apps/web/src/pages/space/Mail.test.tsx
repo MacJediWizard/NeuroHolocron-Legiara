@@ -195,6 +195,13 @@ function popover() {
   return document.querySelector<HTMLElement>('[data-slot="popover-content"]');
 }
 
+/** Puts text in an input or textarea the way typing does. */
+function typeInto(field: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const proto = Object.getPrototypeOf(field) as object;
+  Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 /** The checkbox a person ticks for a label in the open Labels popover. */
 function checkbox(name: string) {
   const text = Array.from(popover()!.querySelectorAll("label")).find(
@@ -525,14 +532,13 @@ it("sends to the address inside a pasted name and address", async () => {
   await renderMail();
   await click(() => container.querySelector('button[aria-label="Compose"]'));
   await onScreen(() => document.body.querySelector('input[placeholder="name@example.com"]'));
-  const fill = (index: number, value: string) => {
-    const field = document.body.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
-      '[role="dialog"] input, [role="dialog"] textarea',
-    )[index]!;
-    const proto = Object.getPrototypeOf(field) as object;
-    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
-    field.dispatchEvent(new Event("input", { bubbles: true }));
-  };
+  const fill = (index: number, value: string) =>
+    typeInto(
+      document.body.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+        '[role="dialog"] input, [role="dialog"] textarea',
+      )[index]!,
+      value,
+    );
   act(() => {
     fill(0, 'Jane Doe <jane@example.com>, "Smith, Bo" <bo@example.com>');
     fill(1, "sam@example.com ana@example.com");
@@ -550,6 +556,62 @@ it("sends to the address inside a pasted name and address", async () => {
     subject: "Plan",
     text: "Draft attached.",
   });
+});
+
+it("holds the new email as typed until the send ends", async () => {
+  const held = deferred<unknown>();
+  api.mail.send.mockReturnValueOnce(held.promise);
+  const mailbox = { provider: "bot", displayName: "Reports", unreadCount: 0 };
+  api.mail.mailboxes.mockResolvedValue([
+    { ...mailbox, id: "mailbox-1", address: "bot@example.com" },
+    { ...mailbox, id: "mailbox-2", address: "other@example.com" },
+  ]);
+  await renderMail();
+  await click(() => container.querySelector('button[aria-label="Compose"]'));
+  await onScreen(() => document.body.querySelector('input[placeholder="name@example.com"]'));
+  const from = () => document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[id]')!;
+  const fields = () => [
+    ...document.body.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      '[role="dialog"] input:not([aria-hidden]), [role="dialog"] textarea',
+    ),
+  ];
+  const typed = ["jane@example.com", "", "Plan", "Draft attached."];
+  act(() => {
+    for (const [index, field] of fields().entries()) typeInto(field, typed[index]!);
+  });
+  await act(async () =>
+    document.body.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit(),
+  );
+
+  expect(fields().map((field) => field.readOnly)).toEqual([true, true, true, true]);
+  expect(from().disabled).toBe(true);
+
+  await act(async () => held.reject(new Error("offline")));
+  await settle();
+  expect(fields().map((field) => field.readOnly)).toEqual([false, false, false, false]);
+  expect(from().disabled).toBe(false);
+  expect(fields().map((field) => field.value)).toEqual(typed);
+});
+
+it("keeps reply text typed while the reply is sending", async () => {
+  const held = deferred<unknown>();
+  api.mail.send.mockReturnValueOnce(held.promise);
+  await renderMail();
+  await openConversation(first.subject);
+  const box = () => container.querySelector("textarea")!;
+  const type = (value: string) => act(() => typeInto(box(), value));
+  const send = () => act(async () => box().form!.requestSubmit());
+
+  type("See you then.");
+  await send();
+  type("See you then. One more thing");
+  await act(async () => held.resolve({}));
+  await settle();
+  expect(box().value).toBe("See you then. One more thing");
+
+  await send();
+  await settle();
+  expect(box().value).toBe("");
 });
 
 it("keeps the open mailbox through reorder and clears its label and reader on removal", async () => {

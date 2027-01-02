@@ -221,6 +221,25 @@ describe("PipedreamTriggerProvider", () => {
     expect(accounts[0]?.credentials?.externalUserId).toMatch(/^rkz_/);
   });
 
+  it("leaves out accounts that lost their access", async () => {
+    const account = (id: string, state: { healthy?: boolean; dead?: boolean } = {}) => ({
+      id,
+      app: { name_slug: "github" },
+      ...state,
+    });
+    const client = fakeClient({
+      listConnectedAccounts: vi.fn(async () => [
+        account("old", { dead: true }),
+        account("expired", { healthy: false }),
+        account("new", { healthy: true, dead: false }),
+      ]),
+    });
+    const accounts = await new PipedreamTriggerProvider(CONFIG, client).listConnectedAccounts({
+      userId: "user-1",
+    });
+    expect(accounts.map(({ externalAccountId }) => externalAccountId)).toEqual(["new"]);
+  });
+
   it("keeps the server-bound authProvisionId when trigger config includes the app key", async () => {
     const client = fakeClient();
     const provider = new PipedreamTriggerProvider(CONFIG, client);

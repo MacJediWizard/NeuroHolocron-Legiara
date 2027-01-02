@@ -17,6 +17,7 @@ import {
   parkedInboxChats,
   removeInboxSpace,
   retryInboxSpaceFallback,
+  savedInboxToPaint,
   selectInboxSpace,
   snoozedHeadingKey,
   spaceHeadingKey,
@@ -784,4 +785,27 @@ it("keeps a snoozed chat out of the off-screen unread pills", () => {
     attention: 0,
   });
   expect(inboxSignal({ type: "bot", bot: { ...bot, unread: true } }).unread).toBe(1);
+});
+
+describe("savedInboxToPaint", () => {
+  const saved = {
+    bots: [bot, { ...bot, id: "bot-deleted-since" }],
+    groups: [],
+    botSections: [],
+    spaces: [],
+    me: { userId: "user-1", spaceId: "space-work", name: "Ada" },
+  };
+  // A Space row carries fewer fields than a saved record.
+  const row = { id: bot.id, name: "Renamed since" } as MobileBot;
+
+  it("lays the rows listed now over the saved records, leaving a newer chat to the load", () => {
+    const added = { ...bot, id: "bot-added-since" };
+    const painted = savedInboxToPaint(saved, [space({ bots: [row, added] })], "space-work");
+    expect(painted?.bots).toEqual([{ ...bot, name: "Renamed since" }]);
+  });
+
+  it("paints the copy of an unlisted Space, and never another Space's copy", () => {
+    expect(savedInboxToPaint(saved, [], "space-work")).toBe(saved);
+    expect(savedInboxToPaint(saved, [], "space-home")).toBeNull();
+  });
 });

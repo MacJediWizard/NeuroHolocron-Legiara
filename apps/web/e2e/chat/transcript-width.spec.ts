@@ -71,3 +71,35 @@ test("a reply taller than two screens can be answered from its last line", async
   expect(bubbleBox.y + bubbleBox.height - replyBox.y - replyBox.height).toBeLessThan(12);
   await captureScreenshot(page, testInfo, "long-reply-actions-last-line");
 });
+
+test("narrow desktop chat drops the side action gutter so messages stay readable", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  for (const theme of ["dark", "light"] as const) {
+    await page.goto(`/e2e/fixtures/gallery.html?embed&scenario=text-styles&theme=${theme}`);
+    const transcript = page.getByTestId("transcript");
+    const row = page
+      .locator("[data-message-id]")
+      .filter({ has: page.getByTestId("message-bot-bubble") })
+      .first();
+    const bubble = row.getByTestId("message-bot-bubble");
+    const bubbleBox = (await bubble.boundingBox())!;
+    const transcriptBox = (await transcript.boundingBox())!;
+    expect(bubbleBox.width / transcriptBox.width).toBeGreaterThan(0.7);
+    expect(await transcript.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
+    await transcript.evaluate((node) => node.scrollTo(0, node.scrollHeight));
+    const rail = row.getByTestId("message-hover-rail");
+    await expect(async () => {
+      await bubble.hover({ position: { x: 8, y: (await bubble.boundingBox())!.height - 8 } });
+      await expect(rail).toHaveCSS("opacity", "1", { timeout: 1_000 });
+    }).toPass();
+    const reply = row.getByRole("button", { name: "Reply", exact: true });
+    await expect(reply).toBeInViewport({ ratio: 1 });
+    const afterBubbleBox = (await bubble.boundingBox())!;
+    const railBox = (await rail.boundingBox())!;
+    expect(railBox.y).toBeGreaterThanOrEqual(afterBubbleBox.y + afterBubbleBox.height - 1);
+    expect(await transcript.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
+    await captureScreenshot(page, testInfo, `narrow-desktop-chat-${theme}`);
+  }
+});

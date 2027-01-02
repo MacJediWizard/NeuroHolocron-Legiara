@@ -5,6 +5,7 @@ import {
   chatSnoozed,
   groupBotsForSidebar,
   logoAvatarNeedsAttention,
+  relist,
   unifiedInboxGroups,
 } from "@rakazo/core";
 import { captureApiRequestContext, rpc, selectedSpaceId } from "../api/api";
@@ -12,6 +13,7 @@ import { adoptDeletedSpaceFallback, selectSpace } from "../api/api-server";
 import type { MobileBot, MobileGroup, MobileSpace } from "../api/mobile-types";
 import { mobileLogoAvatarActivity } from "../bots/logo-avatar-activity";
 import type { InboxSignal } from "./offscreen-unreads";
+import type { SavedInbox } from "./saved-chats";
 
 export type InboxSpace = Pick<
   MobileSpace,
@@ -300,6 +302,28 @@ export function spaceInboxItems(
     }
     return [...items, ...tail];
   });
+}
+
+/**
+ * What opening a Space paints before its load answers: the saved copy, under the rows listed on
+ * screen now, since chats deleted or renamed since that copy would otherwise come back. Nothing
+ * without a copy of this Space.
+ */
+export function savedInboxToPaint(
+  saved: SavedInbox | null,
+  listed: readonly Pick<InboxSpace, "id" | "bots" | "groups" | "botSections">[],
+  spaceId: string,
+) {
+  if (saved?.me.spaceId !== spaceId) return null;
+  const space = listed.find(({ id }) => id === spaceId);
+  // Another organization's Space is not listed, so its copy is all there is.
+  if (!space) return saved;
+  return {
+    ...saved,
+    bots: relist<MobileBot>(saved.bots, space.bots),
+    groups: relist<MobileGroup>(saved.groups, space.groups),
+    botSections: space.botSections,
+  };
 }
 
 export async function selectInboxSpace(

@@ -49,6 +49,7 @@ import {
   sanitizeIntegrationError,
   sanitizePayload,
   staleAccountIds,
+  thrownCallMessage,
   withRecoveryHint,
 } from "./composio-errors.js";
 import {
@@ -656,6 +657,7 @@ export class ComposioConnector implements ComposioProvider {
       return;
     }
     const executed = [];
+    let sent = false;
     try {
       const scopedError = scopedAccountCallError(call, context);
       if (scopedError) {
@@ -707,6 +709,7 @@ export class ComposioConnector implements ComposioProvider {
       }
       for (const item of planned) {
         context.signal.throwIfAborted();
+        sent = !returnsToolSchemas(item.tool);
         const result = await session.execute(
           item.tool,
           item.args,
@@ -750,7 +753,7 @@ export class ComposioConnector implements ComposioProvider {
       yield {
         type: "error",
         reason: classifyComposioError(error),
-        message: withRecoveryHint(sanitizeIntegrationError(error)),
+        message: thrownCallMessage(error, sent),
         ...(logIds.length > 0 ? { logIds } : {}),
       };
       // Composio may have run a cancelled call. Ending without a result leaves its effect

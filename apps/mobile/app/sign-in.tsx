@@ -17,6 +17,7 @@ import {
   useContext,
   useEffect,
   useReducer,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -62,6 +63,7 @@ import { CallKeyboardContext } from "../lib/calls/call-keyboard-context";
 import { hasIncomingShare } from "../lib/composer/incoming-share";
 import { FORM_COLUMN_WIDTH } from "../lib/layout/adaptive-layout";
 import { useMobileTokens } from "../lib/native/native";
+import { useAppForeground } from "../lib/platform/app-foreground";
 import { queryClient, rpcQuery } from "../lib/query/query";
 import { confirmUnsentSendLoss } from "../lib/thread/send/unsent-send-warning";
 
@@ -93,6 +95,8 @@ export default function SignIn() {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [ready, setReady] = useState(false);
+  const foreground = useAppForeground();
+  const wasForeground = useRef(foreground);
   const [hasSession, setHasSession] = useState(false);
   const [apiBase, setApiBase] = useState(() => currentApiBase());
   const [code, setCode] = useState("");
@@ -123,6 +127,12 @@ export default function SignIn() {
       active = false;
     };
   }, [apiBase]);
+
+  useEffect(() => {
+    const resumed = !wasForeground.current && foreground;
+    wasForeground.current = foreground;
+    if (resumed && capabilityError) dispatch({ type: "retry" });
+  }, [foreground, capabilityError]);
 
   useEffect(() => {
     let active = true;

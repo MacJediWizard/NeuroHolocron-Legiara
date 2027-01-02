@@ -1,5 +1,6 @@
 import type { NotificationMessage } from "@rakazo/adapter-kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { expoPushData } from "../../notifications/expo-push.js";
 import type { ExecutorDeps } from "../executor/executor-deps.js";
 import { notifyMemberMessage, notifyMemorySuggestion, notifyRun } from "./run-notifications.js";
 
@@ -131,6 +132,17 @@ function deps({
 }
 
 describe("notifyRun chat alerts", () => {
+  it("tells a phone that a push comes from a routine", async () => {
+    const { value, send } = deps();
+    await notifyRun(value, { ...run, trigger: "routine" }, message);
+    await notifyRun(value, run, message);
+    const [routine, reply] = send.mock.calls.map(([notice]) =>
+      expoPushData(notice, "space-1", "delivery-1"),
+    );
+    expect(routine).toHaveProperty("scheduled", true);
+    expect(reply).toHaveProperty("scheduled", false);
+  });
+
   it("checks each phone recipient against the saved reply after the live alert", async () => {
     const { value, send } = deps({ members: ["user-1", "user-2"] });
     const findFirst = vi
