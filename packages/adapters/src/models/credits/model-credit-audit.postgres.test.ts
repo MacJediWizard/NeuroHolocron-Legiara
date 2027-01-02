@@ -103,7 +103,7 @@ dbTests("durable model credit audit", () => {
     const events = await prisma.billingAuditEvent.findMany({ where: { callId: f.callId } });
     expect(events.filter((e) => e.kind === "reservation")).toHaveLength(1);
     expect(events.filter((e) => e.kind === "settlement")).toHaveLength(1);
-    expect(events.some((e) => e.kind === "usage")).toBe(true);
+    expect(events.some((e) => e.kind === "usage")).toBe(false);
   });
   it("rolls back usage and journal inserts when attribution does not match", async () => {
     const f = await fixture();
@@ -322,7 +322,7 @@ dbTests("durable model credit audit", () => {
     await createModelCreditReconciler({ prisma, now: () => new Date(Date.now() + 10 * 60_000) })();
     expect((await creditAccount(prisma, f.organizationId)).balanceMicros).toBe(10_000_000n);
   });
-  it("keeps both the estimate and authoritative correction in the journal", async () => {
+  it("records the authoritative credit correction in the journal and updates usage", async () => {
     const f = await fixture();
     await recordCreditReceipt(prisma, f.callId, {
       ...f.usage,
@@ -339,9 +339,7 @@ dbTests("durable model credit audit", () => {
     const events = await prisma.billingAuditEvent.findMany({
       where: { callId: f.callId, kind: { in: ["usage", "usage_correction", "correction"] } },
     });
-    expect(events.map((e) => e.kind)).toEqual(
-      expect.arrayContaining(["usage", "usage_correction", "correction"]),
-    );
+    expect(events.map((e) => e.kind)).toEqual(["correction"]);
     expect(
       (await prisma.usageRecord.findUniqueOrThrow({ where: { callId: f.callId } })).costSource,
     ).toBe("provider-reported");
@@ -361,7 +359,7 @@ dbTests("durable model credit audit", () => {
     expect(await prisma.usageRecord.count({ where: { callId: f.callId } })).toBe(1);
     expect((await creditAccount(prisma, f.organizationId)).balanceMicros).toBe(9_500_000n);
   });
-  it("corrects every mutable usage bucket and preserves the original pricing evidence", async () => {
+  it("corrects every mutable usage bucket without duplicating usage rows into the billing journal", async () => {
     const f = await fixture();
     await recordUsage(
       prisma,
@@ -383,13 +381,11 @@ dbTests("durable model credit audit", () => {
     expect(
       await prisma.usageRecord.findUniqueOrThrow({ where: { callId: f.callId } }),
     ).toMatchObject({ cacheWrite1hTokens: 3, pricingSnapshot: { input: 1 } });
-    const original = await prisma.billingAuditEvent.findFirstOrThrow({
-      where: { callId: f.callId, kind: "usage" },
-    });
-    expect(original.details).toMatchObject({
-      cacheWrite1hTokens: 9,
-      pricingSnapshot: { input: 2 },
-    });
+    expect(
+      await prisma.billingAuditEvent.count({
+        where: { callId: f.callId, kind: { in: ["usage", "usage_correction"] } },
+      }),
+    ).toBe(0);
   });
   it("journals partial refunds as inverse deltas and never re-credits a replayed purchase", async () => {
     const f = await fixture();
