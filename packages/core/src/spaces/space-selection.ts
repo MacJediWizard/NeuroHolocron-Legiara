@@ -20,3 +20,18 @@ export function spaceRequestHeaders(
   else headers.delete("x-rakazo-space-id");
   return headers;
 }
+
+/**
+ * The `shown` rows over their saved records, to paint a Space visited before without bringing
+ * back what changed since. A row added since has no record until the load answers.
+ */
+export function relist<T extends { id: string }>(
+  saved: readonly T[],
+  shown: readonly (Partial<T> & { id: string })[],
+): T[] {
+  const records = new Map(saved.map((record) => [record.id, record]));
+  return shown.flatMap((row) => {
+    const record = records.get(row.id);
+    return record ? [{ ...record, ...row }] : [];
+  });
+}

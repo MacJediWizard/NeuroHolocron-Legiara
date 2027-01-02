@@ -1,5 +1,5 @@
 import type { AppBootstrap, Space } from "@rakazo/contracts";
-import { createListeners } from "@rakazo/core";
+import { createListeners, relist } from "@rakazo/core";
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import type { NavigateFunction, NavigateOptions, To } from "react-router-dom";
@@ -115,15 +115,6 @@ export function seedForSwitch(
     ? seed.groups.some(({ id }) => id === groupId)
     : !botId || seed.bots.some(({ id }) => id === botId);
   return hasChat ? seed : undefined;
-}
-
-/** The `shown` rows over their saved records. One added since has no record until the load answers. */
-function relist<T extends { id: string }>(saved: T[], shown: (Partial<T> & { id: string })[]): T[] {
-  const records = new Map(saved.map((record) => [record.id, record]));
-  return shown.flatMap((row) => {
-    const record = records.get(row.id);
-    return record ? [{ ...record, ...row }] : [];
-  });
 }
 
 export function spaceSwitchDecision(
