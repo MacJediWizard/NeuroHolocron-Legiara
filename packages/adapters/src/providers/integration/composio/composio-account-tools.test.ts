@@ -87,7 +87,7 @@ it("executes a scoped Drive route using the selected personal account", async ()
   });
 });
 
-describe("a cancelled run", () => {
+describe("a call that ends without a result", () => {
   function cancellableDrive() {
     const client = new FakeComposioClient();
     const ref = client.connect("user", "googledrive");
@@ -123,6 +123,7 @@ describe("a cancelled run", () => {
     };
     return {
       abort,
+      client,
       context,
       sent,
       connector: new ComposioConnector({ client }),
@@ -183,5 +184,72 @@ describe("a cancelled run", () => {
     })();
     await expect(running).rejects.toMatchObject({ name: "AbortError" });
     expect(sent).toEqual([expect.objectContaining({ signal: abort.signal })]);
+  });
+
+  async function failedMessages(
+    drive: ReturnType<typeof cancellableDrive>,
+    tool: string,
+  ): Promise<string[]> {
+    const account = drive.context.connectedConnections![0]!;
+    const route = {
+      connectorId: "composio",
+      connectionId: account.id,
+      resourceId: account.externalId,
+      resourceRevision: account.providerRef,
+      toolName: tool,
+    };
+    const messages: string[] = [];
+    for (const call of [
+      { tool, args: {}, executionId: "session-call" },
+      { tool, route, args: {}, executionId: "account-call" },
+    ]) {
+      for await (const event of drive.connector.execute(call, drive.context)) {
+        if (event.type === "error") messages.push(event.message);
+      }
+    }
+    return messages;
+  }
+
+  // As the SDK throws it: the client's error, which has the status, is the cause.
+  const sdkError = (status?: number) =>
+    new Error("Error executing the tool", {
+      cause: Object.assign(new Error("failed"), { status, headers: undefined }),
+    });
+  const named = (name: string) => Object.assign(new Error("failed"), { name });
+
+  it.each([
+    ["no answer", sdkError(), true],
+    ["a server error", sdkError(503), true],
+    ["a reply cut off halfway", new Error("Error", { cause: new TypeError("terminated") }), true],
+    ["a rate limit", sdkError(429), false],
+    ["a rejected request", sdkError(400), false],
+    ["a request for approval", named("ComposioToolInputRequiredError"), false],
+  ])("says whether a sent call may have run after %s", async (_label, error, warned) => {
+    const drive = cancellableDrive();
+    drive.onSend(async () => {
+      throw error;
+    });
+
+    const messages = await failedMessages(drive, "GOOGLEDRIVE_CREATE_FILE");
+
+    expect(drive.sent).toHaveLength(2);
+    expect(messages.map((message) => message.includes("may have run"))).toEqual([warned, warned]);
+  });
+
+  it("does not say so when no action was sent", async () => {
+    const drive = cancellableDrive();
+    drive.onSend(async () => {
+      throw sdkError();
+    });
+    const [search] = await failedMessages(drive, "COMPOSIO_SEARCH_TOOLS");
+    expect(search).not.toContain("may have run");
+
+    const unreachable = cancellableDrive();
+    unreachable.client.create = async () => {
+      throw sdkError();
+    };
+    const messages = await failedMessages(unreachable, "GOOGLEDRIVE_CREATE_FILE");
+    expect(messages).toHaveLength(2);
+    expect(messages.join()).not.toContain("may have run");
   });
 });

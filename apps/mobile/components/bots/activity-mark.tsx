@@ -81,7 +81,6 @@ export function ActivityMark({
   const photo = bot.color.startsWith("data:image/");
   return (
     <Animated.View
-      exiting={reducedMotion ? undefined : FadeOut.duration(ROW_MS)}
       style={[{ flexDirection: "row", alignItems: "center", gap: 8, overflow: "hidden" }, rowStyle]}
     >
       <Animated.View style={[{ width: MARK_SIZE, height: MARK_SIZE }, markStyle]}>

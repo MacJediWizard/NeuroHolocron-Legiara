@@ -20,12 +20,12 @@ import {
   botTemplateApps,
   buildSkillMd,
   findBotTemplate,
-  renameSkillMd,
 } from "@rakazo/core";
-import { availableInSpace, Prisma, runAsSystemInTransaction } from "@rakazo/db";
+import { runAsSystemInTransaction } from "@rakazo/db";
 import type { AgentImportServices, Built } from "./agent-import.js";
 import { savedTimeZone, writeImportedBot } from "./agent-import.js";
 import { requestDigest } from "./agent-import-digest.js";
+import { reuseSkills } from "./agent-import-existing.js";
 import { approvedBotTemplates, findApprovedBotTemplate } from "./bot-template-shares.js";
 
 /** One bot per template: creating it again returns the bot it made, until that bot is archived or deleted. */
@@ -149,8 +149,6 @@ export async function createBotFromTemplate<PreparedKey>(
     findBotTemplate(input.templateId) ??
     (await findApprovedBotTemplate(services.prisma, input.templateId));
   if (!template) throw new ORPCError("NOT_FOUND", { message: "No template has that id." });
-  // Skills the plan reuses instead of adding, checked again when the bot is written.
-  let reusedRows: { id: string; name: string; content: string }[] = [];
   const request: Parameters<typeof writeImportedBot>[2] = {
     importKey: importKey(template.id),
     // The same for every version, so an existing bot is returned whatever changed since.
@@ -179,40 +177,12 @@ export async function createBotFromTemplate<PreparedKey>(
       const built = templatePlan(template, await savedTimeZone(services.prisma, actor));
       // A skill an earlier copy of this bot added, still unchanged (perhaps renamed on a clash),
       // is reused rather than added again; the routines' mentions are pointed at it.
-      const kept = await services.prisma.agentSkill.findMany({
-        where: {
-          // A plugin can be disabled or uninstalled independently of this bot.
-          source: "user",
-          AND: [
-            availableInSpace(actor),
-            {
-              OR: template.skills.map((skill) => ({
-                name: { startsWith: skill.name, mode: "insensitive" as const },
-              })),
-            },
-          ],
-        },
-        select: { id: true, name: true, content: true },
-        orderBy: { createdAt: "asc" },
-      });
-      const reused = new Map<string, string>();
-      reusedRows = [];
-      for (const skill of template.skills) {
-        const copy = new RegExp(`^${escapeRegExp(skill.name)}(?:-\\d+)?$`, "i");
-        const row = kept.find(
-          (item) =>
-            copy.test(item.name) && item.content === renameSkillMd(buildSkillMd(skill), item.name),
-        );
-        if (row) {
-          reused.set(skill.name, row.name);
-          reusedRows.push(row);
-        }
-      }
-      built.plan.skills = built.plan.skills.filter((skill) => !reused.has(skill.id));
-      request.selection.skills = built.plan.skills.map((skill) => skill.id);
+      const { added, ...reused } = await reuseSkills(services.prisma, actor, built.plan.skills);
+      built.plan.skills = added;
+      request.selection.skills = added.map((skill) => skill.id);
       // Renamed in the write, in one pass with every other name, so `@garden tools` is never
       // read as a reused `@garden`.
-      return { ...built, reusedSkills: reused };
+      return { ...built, ...reused };
     },
     // An archived bot no longer counts as the template's bot: its record makes way for the new
     // one, in the same transaction, so a failed create leaves the archived bot's record in place.
@@ -247,23 +217,6 @@ export async function createBotFromTemplate<PreparedKey>(
           });
         }
       }
-      // A reused skill stays as planned until the bot is written: deleting or editing it waits.
-      if (reusedRows.length) {
-        const locked = await tx.$queryRaw<{ id: string; name: string; content: string }[]>`
-          SELECT id, name, content FROM agent_skills
-          WHERE id IN (${Prisma.join(reusedRows.map((row) => row.id))}) FOR SHARE`;
-        const unchanged = reusedRows.every((row) =>
-          locked.some(
-            (item) => item.id === row.id && item.name === row.name && item.content === row.content,
-          ),
-        );
-        if (!unchanged) {
-          throw new ORPCError("CONFLICT", {
-            message: "A skill this bot uses just changed. Try again.",
-            data: { reason: "skill_changed" },
-          });
-        }
-      }
       await tx.agentImport.deleteMany({
         where: {
           spaceId: actor.spaceId,
@@ -275,8 +228,4 @@ export async function createBotFromTemplate<PreparedKey>(
     },
   };
   return writeImportedBot(services, actor, request, signal);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

@@ -2,7 +2,7 @@ import type { ConnectorErrorReason } from "@rakazo/adapter-kit";
 import { errorMessage } from "@rakazo/core";
 import { classifyConnectorError } from "../../../integrations/connector-safety.js";
 import type { AccessRefusal } from "./composio-refusals.prompt.js";
-import { ACCESS_RECOVERY } from "./composio-refusals.prompt.js";
+import { ACCESS_RECOVERY, MAY_HAVE_RUN_WARNING } from "./composio-refusals.prompt.js";
 
 /** A timeout, dropped connection, cancellation, rate limit or server error from the API. The
  * client sets `status` on every API error and leaves it unset when no response came back. */
@@ -11,6 +11,16 @@ export function isComposioOutage(error: unknown): boolean {
   const status = error.status;
   if (status === undefined) return true;
   return typeof status === "number" && (status === 408 || status === 429 || status >= 500);
+}
+
+/** Whether a sent call's action may have run: only a definite refusal says it did not. */
+function mayHaveRun(error: unknown): boolean {
+  if (!(error instanceof Error)) return true;
+  // Composio answers this before it runs the action.
+  if (error.name === "ComposioToolInputRequiredError") return false;
+  // The SDK wraps the client's error, which is the one that carries the status.
+  const { status } = (error.cause ?? error) as { status?: unknown };
+  return typeof status !== "number" || status < 400 || status === 408 || status >= 500;
 }
 
 /** The session named a connected account the provider no longer has for this user. */
@@ -109,9 +119,16 @@ const SHARED_ACCESS_SCOPE =
 export function withSharedAccessHint(message: string): string {
   const scope = SHARED_ACCESS_SCOPE.exec(message)?.[0];
   if (!scope) return message;
+  return withSentence(
+    message,
+    `This call needs the ${scope} permission; reconnect if the connection was made before it was added.`,
+  );
+}
+
+function withSentence(message: string, sentence: string): string {
   let end = message.length;
   while (end > 0 && (message[end - 1] === "." || message[end - 1]?.trim() === "")) end--;
-  return `${message.slice(0, end)}. This call needs the ${scope} permission; reconnect if the connection was made before it was added.`;
+  return `${message.slice(0, end)}. ${sentence}`;
 }
 
 const ACCESS_REASONS: Array<[AccessRefusal, RegExp]> = [
@@ -173,10 +190,13 @@ export function withRecoveryHint(message: string): string {
   const hinted = withSharedAccessHint(message);
   if (hinted !== message) return hinted;
   const recovery = accessRefusal(message)?.recovery;
-  if (!recovery) return message;
-  let end = message.length;
-  while (end > 0 && (message[end - 1] === "." || message[end - 1]?.trim() === "")) end--;
-  return `${message.slice(0, end)}. ${recovery}`;
+  return recovery ? withSentence(message, recovery) : message;
+}
+
+/** The tool error for a thrown call; `sent` says Composio was handed an action to run. */
+export function thrownCallMessage(error: unknown, sent: boolean): string {
+  const message = withRecoveryHint(sanitizeIntegrationError(error));
+  return sent && mayHaveRun(error) ? withSentence(message, MAY_HAVE_RUN_WARNING) : message;
 }
 
 export function sanitizeIntegrationError(error: unknown): string {

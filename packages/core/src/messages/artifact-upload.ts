@@ -5,6 +5,8 @@ import { retry } from "../primitives/retry.js";
 // a slow connection that is still moving finishes.
 const UPLOAD_BASE_TIMEOUT_MS = 60_000;
 const UPLOAD_MIN_BYTES_PER_MS = 32;
+// Node's default `requestTimeout`.
+const SERVER_REQUEST_TIMEOUT_MS = 300_000;
 
 export type ArtifactTarget = { botId: string } | { groupId: string };
 
@@ -40,12 +42,26 @@ type UploadedArtifact = { id: string; replayed?: boolean };
 const uploadTimeoutMs = (bytes: number) =>
   UPLOAD_BASE_TIMEOUT_MS + Math.ceil(bytes / UPLOAD_MIN_BYTES_PER_MS);
 
-/** Sends the file's bytes as they are (single request <= 50 MiB, chunked above that). */
+/**
+ * The bytes these files put on the connection when uploaded together, which each of their
+ * deadlines then has to allow for; undefined when that passes the server's limit for one request,
+ * so they must take turns.
+ */
+export function sharedUploadBytes(sizes: readonly number[]): number | undefined {
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  return uploadTimeoutMs(total) <= SERVER_REQUEST_TIMEOUT_MS ? total : undefined;
+}
+
+/**
+ * Sends the file's bytes as they are (single request <= 50 MiB, chunked above that).
+ * `sharedBytes` comes from `sharedUploadBytes` when other files upload at the same time.
+ */
 export async function uploadArtifactBytes(
   target: ArtifactTarget,
   source: ArtifactUploadSource,
   meta: ArtifactUploadMeta,
   transport: ArtifactUploadTransport,
+  sharedBytes = source.size,
 ): Promise<UploadedArtifact> {
   if (source.size > ATTACHMENT_SINGLE_UPLOAD_MAX_BYTES) {
     return uploadArtifactBytesChunked(target, source, meta, transport);
@@ -63,7 +79,7 @@ export async function uploadArtifactBytes(
         },
         body: source.slice(0, source.size),
       },
-      uploadTimeoutMs(source.size),
+      uploadTimeoutMs(sharedBytes),
     ),
   ) as Promise<UploadedArtifact>;
 }

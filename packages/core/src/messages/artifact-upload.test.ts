@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ArtifactUploadSource, ArtifactUploadTransport } from "./artifact-upload.js";
-import { uploadArtifactBytes } from "./artifact-upload.js";
+import { sharedUploadBytes, uploadArtifactBytes } from "./artifact-upload.js";
 
 const MIB = 1024 * 1024;
 const meta = { name: "quarter report.pdf", mimeType: "application/pdf", clientNonce: "nonce-1" };
@@ -63,6 +63,18 @@ describe("uploadArtifactBytes", () => {
         body: `0-${50 * MIB}`,
       },
     ]);
+  });
+
+  it("gives a file the time that all files uploaded with it need", async () => {
+    const { transport } = server();
+    const send = vi.spyOn(transport, "send");
+    const shared = sharedUploadBytes([MIB, 3 * MIB]);
+    await uploadArtifactBytes({ botId: "bot-1" }, source(MIB), meta, transport, shared);
+    expect(send.mock.calls[0]![2]).toBe(60_000 + (4 * MIB) / 32);
+  });
+
+  it("has files take turns when together they outlast one request", () => {
+    expect(sharedUploadBytes([4 * MIB, 4 * MIB])).toBeUndefined();
   });
 
   it("sends a larger file in parts, trying a failed part once more", async () => {

@@ -68,6 +68,7 @@ export function expoPushData(
     ...(spaceId ? { spaceId } : {}),
     ...(message.groupId ? { groupId: message.groupId } : {}),
     ...(message.attention === false ? { attention: false } : {}),
+    ...(message.scheduled === undefined ? {} : { scheduled: message.scheduled }),
   };
 }
 

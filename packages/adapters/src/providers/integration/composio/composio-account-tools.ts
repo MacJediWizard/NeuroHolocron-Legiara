@@ -36,6 +36,7 @@ import {
   composioResultError,
   sanitizeIntegrationError,
   sanitizePayload,
+  thrownCallMessage,
   withRecoveryHint,
 } from "./composio-errors.js";
 
@@ -185,6 +186,7 @@ export function composioAccountTools(
     call: ConnectorCall,
     context: AdapterContext,
   ): AsyncIterable<ConnectorEvent> {
+    let sent = false;
     try {
       if (isLazyCatalogControlRoute(call.route)) {
         yield* executeLazyCatalogControl(call, catalogEntries(await tools(context)), (resolved) =>
@@ -229,12 +231,11 @@ export function composioAccountTools(
         };
         return;
       }
-      const result = await session.execute(
-        route.toolName,
-        await prepareArgs(route.toolName, call.args, context),
-        undefined,
-        { signal: context.signal },
-      );
+      const args = await prepareArgs(route.toolName, call.args, context);
+      sent = true;
+      const result = await session.execute(route.toolName, args, undefined, {
+        signal: context.signal,
+      });
       if (result.error || result.resultType !== "completed") {
         const rawError = composioResultError(
           result.error || `${route.toolName} failed`,
@@ -252,7 +253,7 @@ export function composioAccountTools(
       yield {
         type: "error",
         reason: classifyComposioError(error),
-        message: withRecoveryHint(sanitizeIntegrationError(error)),
+        message: thrownCallMessage(error, sent),
       };
       // As in ComposioConnector.execute: a cancelled call may have run, so it gets no result.
       context.signal.throwIfAborted();
@@ -272,7 +273,7 @@ export function composioAccountTools(
       );
     }
     const available = await tools(context);
-    if (available.length <= DIRECT_TOOL_LIMIT) return available;
+    if (context.pinnedWatch || available.length <= DIRECT_TOOL_LIMIT) return available;
     return accountSearchNames(
       lazyCatalogTools(catalogToolPrefix("composio"), "composio", "app", catalogEntries(available)),
     );
@@ -299,6 +300,11 @@ export function composioAccountTools(
           ({ name }) => name === COMPOSIO_ACCOUNT_SEARCH,
         );
         return tool ? { call: { ...call, tool: tool.name, route: tool.route }, tool } : undefined;
+      }
+      if (!call.route && !call.connectionId) {
+        // Saved watches and pages name the account's tool, which a large catalog does not list.
+        const tool = (await tools(context)).find(({ name }) => name === call.tool);
+        return tool && { call: { ...call, route: tool.route }, tool };
       }
       if (!isLazyCatalogControlRoute(call.route) || call.route?.toolName !== CATALOG_EXECUTE)
         return undefined;

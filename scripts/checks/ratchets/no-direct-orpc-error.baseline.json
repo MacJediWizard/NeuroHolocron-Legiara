@@ -6,7 +6,7 @@
   "apps/api/src/bots/agent-import.ts": 3,
   "apps/api/src/bots/agent-secrets.ts": 3,
   "apps/api/src/bots/agent-skills.ts": 9,
-  "apps/api/src/bots/bot-templates.ts": 4,
+  "apps/api/src/bots/bot-templates.ts": 3,
   "apps/api/src/bots/model-pins.ts": 5,
   "apps/api/src/calls/disconnect-voice.ts": 1,
   "apps/api/src/calls/incoming-call-stream.ts": 4,

@@ -2,7 +2,6 @@ import { ORPCError } from "@orpc/server";
 import type { SecretStore } from "@rakazo/adapter-kit";
 import type { AgentImportSettings, ImportedMcpServer } from "@rakazo/adapters";
 import {
-  BUILTIN_AGENT_SKILLS,
   isCatalogModelChoice,
   readAgentImportSettings,
   readBotExportImportSettings,
@@ -75,12 +74,12 @@ import {
   partitionManagedImportApps,
 } from "./agent-import-apps.js";
 import { requestDigest } from "./agent-import-digest.js";
+import { lockReusedSkills, reuseSkills, takenNames } from "./agent-import-existing.js";
 import type { ImportRecord } from "./agent-import-setup.js";
 import { importedSkillNames, RENAMED_INSTRUCTIONS_TOO_LONG } from "./agent-import-skill-names.js";
 
 export { agentImportSetupState } from "./agent-import-setup.js";
 
-type Reader = Pick<Prisma.TransactionClient, "memoryDocument" | "agentSkill" | "mcpServer">;
 type Stored = Awaited<ReturnType<SecretStore["put"]>> | null;
 
 /**
@@ -177,28 +176,6 @@ function parsePlan(
   return plan;
 }
 
-async function takenNames(db: Reader, actor: Actor) {
-  const owner = { spaceId: actor.spaceId, userId: actor.userId };
-  const documents = await db.memoryDocument.findMany({
-    where: { ...owner, scope: "user", botId: null },
-    select: { path: true },
-  });
-  // Names already taken here include the owner's items from other spaces that reach this one.
-  const skills = await db.agentSkill.findMany({
-    where: availableInSpace(actor),
-    select: { name: true },
-  });
-  const servers = await db.mcpServer.findMany({
-    where: availableInSpace(actor),
-    select: { slug: true },
-  });
-  return {
-    spaceMemoryPaths: documents.map((document) => document.path),
-    skillNames: [...skills, ...BUILTIN_AGENT_SKILLS].map((skill) => skill.name),
-    mcpSlugs: servers.map((server) => server.slug),
-  };
-}
-
 export type Built = {
   plan: AgentImportPlan;
   settings: (AgentImportSettings & { keyValues: Map<string, string> }) | null;
@@ -209,6 +186,8 @@ export type Built = {
   connectedKeyIds: Set<string>;
   /** Skills left out of the plan because the user has the same one, by the name theirs has. */
   reusedSkills?: ReadonlyMap<string, string>;
+  /** Those skills as read, which the write checks again. */
+  reusedCopies?: readonly { id: string; name: string; content: string }[];
   /** Whether the organization policy permits personal MCP servers in this space. */
   allowPersonalMcp?: boolean;
 };
@@ -222,7 +201,8 @@ async function buildPlan(
   const { files, includeSecrets } = input;
   const base = parsePlan(files, input.skillFiles, services.routineTriggers);
   const taken = await takenNames(services.prisma, actor);
-  const plan = resolveAgentImportNames(base, taken);
+  const { added, ...reused } = await reuseSkills(services.prisma, actor, base.skills);
+  const plan = resolveAgentImportNames({ ...base, skills: added }, taken);
   const routineInputs = new Map<string, CreateRoutineInputType>();
   const mcpConfigs = new Map<string, ImportedMcpServer & { slug: string }>();
   const connectedKeyIds = new Set<string>();
@@ -240,7 +220,8 @@ async function buildPlan(
         })
       : null;
   }
-  if (!settings) return { plan, settings: null, routineInputs, mcpConfigs, connectedKeyIds };
+  if (!settings)
+    return { plan, settings: null, routineInputs, mcpConfigs, connectedKeyIds, ...reused };
 
   let model: AgentImportPlan["model"] = null;
   if (settings.model) {
@@ -302,6 +283,7 @@ async function buildPlan(
       const original = originalSkillNames.get(skill.id);
       return original ? [[original, skill.name]] : [];
     }),
+    ...reused.reusedSkills,
   ]);
   const fallbackZone = await savedTimeZone(services.prisma, actor);
   const routines = settings.routines.flatMap((routine) => {
@@ -371,6 +353,7 @@ async function buildPlan(
     mcpConfigs,
     connectedKeyIds,
     allowPersonalMcp: allowServers,
+    ...reused,
   };
 }
 
@@ -895,6 +878,8 @@ export async function writeImportedBot<PreparedKey>(
         created: record as unknown as Prisma.InputJsonValue,
       },
     });
+    // Last, since row locks are taken in one order and skills come after threads and bots.
+    await lockReusedSkills(tx, built.reusedCopies ?? []);
   };
   let bot: Bot;
   try {

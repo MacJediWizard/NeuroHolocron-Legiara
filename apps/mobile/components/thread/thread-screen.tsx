@@ -110,7 +110,6 @@ import { RunErrorSheet } from "../cards/run-error-sheet";
 import { ThreadComposer } from "../composer/thread-composer";
 import { PendingVideoCard } from "../media/pending-video-card";
 import { SelectTextSheet } from "../messages/select-text-sheet";
-import { FailedSendBubble } from "./failed-send-bubble";
 import { createThreadHeaderStyles } from "./header/thread-header-styles";
 import { QuoteSheet } from "./quote-sheet";
 import { SelectionBar } from "./selection-bar";
@@ -120,8 +119,9 @@ import { ThreadCartContext } from "./thread-cart-context";
 import { ThreadComposerDock } from "./thread-composer-dock";
 import { ThreadEdgeFade } from "./thread-edge-fade";
 import { ThreadErrorNotice, ThreadFetchErrorNotice } from "./thread-error-notice";
+import { useThreadFindDock } from "./thread-find-bar";
 import { useThreadHeader } from "./thread-header";
-import { LoadEarlierButton, ThreadWorkingFooter } from "./thread-list-controls";
+import { LoadEarlierButton, threadWorkingBots } from "./thread-list-controls";
 import { ThreadMessageList } from "./thread-message-list";
 import { useThreadPins } from "./thread-pins";
 import { useLatestRowActions, useThreadRows } from "./thread-rows";
@@ -563,19 +563,16 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
   } = useThreadRunError(snap?.run, { botId, sideThreadId, groupId, userId, isCurrentTarget });
 
   // Event actions read the latest committed screen state without invalidating settled rows.
-  const jump = useCallback(
+  const jumpTo = useCallback(
     (id: string) => {
       if (chainId) router.setParams({ chainId: undefined });
-      void bestEffort(
-        "jump to thread message",
-        applyMessageJump({
-          botId,
-          groupId,
-          messageId: reactionView.foldedInto.get(id) ?? id,
-        }),
-      );
+      return applyMessageJump({ botId, groupId, messageId: reactionView.foldedInto.get(id) ?? id });
     },
     [applyMessageJump, botId, chainId, groupId, reactionView.foldedInto, router],
+  );
+  const jump = useCallback(
+    (id: string) => void bestEffort("jump to thread message", jumpTo(id)),
+    [jumpTo],
   );
   const pins = useThreadPins({
     target: groupId ? { groupId } : { botId, sideThreadId },
@@ -594,6 +591,16 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
     readOnly,
     checkoutComposer: showingSaved || selection.ids ? undefined : composer.checkoutComposer,
   });
+  const find = useThreadFindDock({
+    threadKey,
+    threadId: shownThreadId,
+    botId,
+    groupId,
+    enabled: Boolean(!readOnly && !sideThreadId && (botId || groupId)),
+    selecting: Boolean(selection.ids),
+    focused,
+    onJump: jumpTo,
+  });
 
   const headerOptions = useThreadHeader({
     threadId: shownThreadId,
@@ -609,6 +616,7 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
     canManageAccess: currentBot?.canManageAccess,
     composingBots,
     pinnedPages: pins.pages,
+    onFind: find.open,
     onShowPins: pins.show,
     onShowCart: cart.show,
     cartCount: cart.count,
@@ -708,7 +716,34 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
     layout: scroll.layoutJumpRow,
   });
 
-  const { liveItems, renderMessageRow, renderItem, listExtraData } = useThreadRows({
+  const composingIds = composingBots ? composingBots.split(",") : [];
+  const workingBots = threadWorkingBots({
+    inGroup,
+    titleBot,
+    currentBotStatus,
+    hasLiveProgress,
+    retryLabel,
+    workingGroupBots,
+  }).map((bot) => ({ ...bot, composing: composingIds.includes(bot.id) }));
+  const workingLabel = activityLine ?? workingFallback(snap?.messages ?? [], workingRoutine);
+  const workingRunId = workingRuns.length === 1 ? workingRuns[0]?.id : undefined;
+  const working = workingBots.length
+    ? {
+        runId: workingRunId,
+        bots: workingBots,
+        atBottom: !scroll.state.detached,
+        label: workingLabel,
+      }
+    : null;
+
+  const {
+    liveItems,
+    failedSendBubbles,
+    workingFooterNode,
+    renderMessageRow,
+    renderItem,
+    listExtraData,
+  } = useThreadRows({
     receipts: sideChats.receipts,
     snap,
     userId,
@@ -731,31 +766,13 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
     markedUnreadMessageId,
     highlightedMessageId: scroll.highlightedMessageId,
     selectedIds: selection.ids,
+    unsentSends: feedback.unsentSends,
+    working,
+    needsModel,
+    onRetrySend: readOnly ? undefined : composer.retry,
+    onDeleteSend: feedback.discard,
   });
 
-  const workingBots =
-    !inGroup &&
-    titleBot &&
-    isRunWorking(currentBotStatus) &&
-    (!hasLiveProgress || Boolean(retryLabel))
-      ? [
-          {
-            id: titleBot.id,
-            name: titleBot.name,
-            color: titleBot.color,
-            avatarSet: titleBot.avatarSet,
-            status: currentBotStatus,
-          },
-        ]
-      : inGroup
-        ? workingGroupBots.map((bot) => ({
-            id: bot.botId,
-            name: bot.name,
-            color: bot.color,
-            avatarSet: bot.avatarSet,
-            status: bot.status,
-          }))
-        : [];
   const pendingVideoCards =
     snap?.pendingVideos?.length && !chain ? (
       <View style={{ gap: 8 }}>
@@ -764,19 +781,6 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
         ))}
       </View>
     ) : null;
-  const workingFooter = (
-    <>
-      {pendingVideoCards}
-      <ThreadWorkingFooter
-        bots={workingBots.map((bot) => ({
-          ...bot,
-          composing: composingBots.split(",").includes(bot.id),
-        }))}
-        atBottom={!scroll.state.detached}
-        label={activityLine ?? workingFallback(snap?.messages ?? [], workingRoutine)}
-      />
-    </>
-  );
 
   const loadEarlierControl =
     (chain ?? snap)?.olderCursor != null ? (
@@ -785,17 +789,6 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
         onPress={() => void (chain ? chain.onLoadOlder() : paging.loadOlderMessages())}
       />
     ) : null;
-
-  const failedSendBubbles = feedback.unsentSends.map((attempt) => (
-    <FailedSendBubble
-      key={attempt.clientNonce}
-      attempt={attempt}
-      needsModel={needsModel}
-      onRetry={readOnly ? undefined : () => composer.retry(attempt)}
-      onDelete={() => feedback.discard(attempt)}
-      userBubble={userBubble}
-    />
-  ));
 
   // Fetch failures stay visible at either paging edge; provider recovery belongs to the live end.
   const visibleRunError = liveEndRunError(normalizedRunError, scroll.pinnedNewerCursor);
@@ -909,7 +902,8 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
                   loadEarlierControl={loadEarlierControl}
                   failedSendBubbles={failedSendBubbles}
                   errorNotice={errorNotice}
-                  workingFooter={workingFooter}
+                  pendingVideoCards={pendingVideoCards}
+                  workingFooter={workingFooterNode}
                   loadingNewer={paging.loadingNewer}
                   showLatest={showLatest}
                 />
@@ -940,6 +934,7 @@ export function Thread({ sessionEpoch, userId }: { sessionEpoch: number; userId:
             attachmentNotice={attachments.attachmentNotice}
             attachments={attachments.activePendingAttachments}
             selectionBar={dockSelectionBar}
+            findBar={find.bar}
             onRemoveAttachment={onRemoveAttachment}
           >
             <MemoThreadComposer

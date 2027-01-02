@@ -1,4 +1,4 @@
-import type { ArtifactTarget, ArtifactUploadMeta } from "@rakazo/core";
+import type { ArtifactTarget, ArtifactUploadMeta, ArtifactUploadTransport } from "@rakazo/core";
 import { uploadArtifactBytes } from "@rakazo/core";
 import { bestEffort } from "@rakazo/logging/best-effort";
 import { recheckSessionOnUnauthorized, withSpaceHeaders } from "../query/rpc";
@@ -20,8 +20,9 @@ export function uploadArtifactFile(
   file: Blob,
   meta: ArtifactUploadMeta,
   spaceId: string | null,
+  sharedBytes?: number,
 ): Promise<{ id: string; replayed?: boolean }> {
-  return uploadArtifactBytes(target, file, meta, {
+  const transport: ArtifactUploadTransport = {
     send: (path, init, timeoutMs) =>
       fetch(path, {
         ...init,
@@ -30,7 +31,8 @@ export function uploadArtifactFile(
       }),
     read: async (response) => (await readArtifactResponse(response)).json(),
     bestEffort,
-  });
+  };
+  return uploadArtifactBytes(target, file, meta, transport, sharedBytes);
 }
 
 export async function fetchArtifactBlob(target: ArtifactTarget, artifactId: string): Promise<Blob> {

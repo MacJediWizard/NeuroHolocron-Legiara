@@ -874,6 +874,7 @@ describe("running a routine retry", () => {
           badge: 1,
           botId: "bot-1",
           threadId: "thread-1",
+          scheduled: true,
           sender: expect.objectContaining({ botId: "bot-1", name: "Assistant" }),
         },
         expect.objectContaining({ userId: "user-1" }),

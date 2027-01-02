@@ -28,6 +28,8 @@ export interface NotificationMessage {
   badge?: number;
   /** False for a reminder that is ordinary news: muting the chat hides it. */
   attention?: boolean;
+  /** Whether a run's message comes from a routine, which a device can turn off on its own. */
+  scheduled?: boolean;
 }
 
 /** A product-authored transactional email, independent of its delivery vendor. */

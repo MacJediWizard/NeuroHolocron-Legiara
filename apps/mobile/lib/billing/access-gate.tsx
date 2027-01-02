@@ -9,6 +9,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -96,9 +97,17 @@ export function useAppAccess() {
     queryClient,
   );
   const { refetch } = billing;
+  const { refetch: refetchSession } = session;
+  const wasForeground = useRef(foreground);
   useEffect(() => {
     if (foreground && session.data === "billing") void refetch({ cancelRefetch: false });
   }, [foreground, session.data, refetch, space]);
+  useEffect(() => {
+    const resumed = !wasForeground.current && foreground;
+    wasForeground.current = foreground;
+    if (resumed && session.error && isServerUnreachable(session.error))
+      void refetchSession({ cancelRefetch: false });
+  }, [foreground, session.error, refetchSession]);
   useEffect(() => {
     if (session.data === "self-hosted") forgetReferrals();
     if (session.data === "billing" && billing.data) rememberReferral(space, billing.data.referral);

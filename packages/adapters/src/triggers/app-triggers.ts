@@ -167,6 +167,7 @@ export class AppTriggerService {
   }
 
   async listAccounts(actor: { spaceId: string; userId: string }) {
+    const listedByProvider = new Map<string, Set<string>>();
     for (const provider of this.registry.list()) {
       if (!provider.listConnectedAccounts) continue;
       const providerId = provider.describe().id;
@@ -175,6 +176,10 @@ export class AppTriggerService {
         provider.listConnectedAccounts({ spaceId: actor.spaceId, userId: actor.userId }),
       );
       if (!discovered) continue;
+      listedByProvider.set(
+        providerId,
+        new Set(discovered.map((account) => `${account.app}\0${account.externalAccountId}`)),
+      );
       for (const account of discovered) {
         const ciphertext = await this.sealCredentials(
           actor.spaceId,
@@ -207,7 +212,7 @@ export class AppTriggerService {
         });
       }
     }
-    return this.prisma.externalTriggerAccount.findMany({
+    const accounts = await this.prisma.externalTriggerAccount.findMany({
       where: { spaceId: actor.spaceId, userId: actor.userId },
       orderBy: [{ createdAt: "asc" }],
       select: {
@@ -219,6 +224,12 @@ export class AppTriggerService {
         createdAt: true,
       },
     });
+    // A disconnected account keeps its row, so it goes after the ones its provider still lists.
+    const isUnlisted = (account: (typeof accounts)[number]) =>
+      listedByProvider
+        .get(account.provider)
+        ?.has(`${account.app}\0${account.externalAccountId}`) === false;
+    return accounts.sort((a, b) => Number(isUnlisted(a)) - Number(isUnlisted(b)));
   }
 
   private signOAuthState(payload: Omit<z.infer<typeof OAuthState>, "nonce">): string {
@@ -409,15 +420,20 @@ export class AppTriggerService {
         userId,
         account.credentialsCiphertext,
       );
-      const created = await provider.subscribe({
-        accountId: account.id,
-        externalAccountId: account.externalAccountId,
-        app: sub.app,
-        event: sub.event,
-        ...(sub.config ? { config: sub.config } : {}),
-        credentials,
-        webhookUrl: this.webhookUrl(sub.provider),
-      });
+      // A refused event must not block the others; the worker's next pass tries it again.
+      const created = await bestEffort(
+        `subscribe app trigger (${sub.provider}:${sub.event})`,
+        provider.subscribe({
+          accountId: account.id,
+          externalAccountId: account.externalAccountId,
+          app: sub.app,
+          event: sub.event,
+          ...(sub.config ? { config: sub.config } : {}),
+          credentials,
+          webhookUrl: this.webhookUrl(sub.provider),
+        }),
+      );
+      if (!created) continue;
       await this.prisma.externalTrigger.upsert({
         where: {
           spaceId_userId_provider_app_event_accountId_configHash: {

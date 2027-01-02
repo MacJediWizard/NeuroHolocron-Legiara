@@ -69,6 +69,7 @@ import {
   inboxNeedsCreateHint,
   removeInboxSpace,
   retryInboxSpaceFallback,
+  savedInboxToPaint,
   selectInboxSpace,
 } from "../lib/inbox/inbox-spaces";
 import { applyUnreadOverrides, withoutArchiving } from "../lib/inbox/inbox-swipe";
@@ -503,6 +504,13 @@ function Home({
     }
   }, [router]);
 
+  const organizeScope = {
+    currentSpaceId: me?.spaceId,
+    current: { bots, groups, botSections },
+    spaces,
+  };
+  const organizeScopeRef = useRef(organizeScope);
+  organizeScopeRef.current = organizeScope;
   const chooseInboxSpace = useCallback(
     async (spaceId: string) => {
       if (spaceActionRef.current.busy) return;
@@ -517,15 +525,15 @@ function Home({
         const refresh = async () => {
           spaceActionRef.current.recoveryId = null;
           setSpaceRecoveryId(null);
-          // A space seen before opens as it was saved; polling stays off until it is painted.
-          const saved = await loadSavedInbox().catch(() => null);
-          if (saved?.me.spaceId === spaceId) {
+          const copy = await loadSavedInbox().catch(() => null);
+          const saved = savedInboxToPaint(copy, organizeScopeRef.current.spaces, spaceId);
+          if (saved) {
             setBots(saved.bots);
             setBotSections(saved.botSections);
             setGroups(saved.groups);
             setMe(saved.me);
           }
-          spaceActionRef.current.busy = false;
+          spaceActionRef.current.busy = false; // Polling stays off until a saved copy is painted.
           await refreshBots();
           await loadActivity();
         };
@@ -676,13 +684,6 @@ function Home({
     },
     [openChat, me?.spaceId],
   );
-  const organizeScope = {
-    currentSpaceId: me?.spaceId,
-    current: { bots, groups, botSections },
-    spaces,
-  };
-  const organizeScopeRef = useRef(organizeScope);
-  organizeScopeRef.current = organizeScope;
   const organize = useCallback(
     async (kind: "bot" | "group", chat: MobileBot | MobileGroup | SpaceBot | SpaceGroup) => {
       const requestId = ++organizeRequestId.current;

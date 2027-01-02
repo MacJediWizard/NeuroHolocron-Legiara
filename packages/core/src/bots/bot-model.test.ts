@@ -1,7 +1,9 @@
 import type { ModelCatalogEntry, ModelCredential } from "@rakazo/contracts";
 import { describe, expect, it } from "vitest";
 import { connectedModelChoices } from "../models/model-providers.js";
+import { modelFallbackFailure } from "../runs/run-error.js";
 import {
+  activeModelCredential,
   botModelPick,
   botModelSelection,
   botModelState,
@@ -772,5 +774,44 @@ describe("botModelState", () => {
     expect(hasWarmPromptCache(twelveMinAgo, "anthropic", now)).toBe(false);
     expect(hasWarmPromptCache(twelveMinAgo, "openai-codex", now)).toBe(true);
     expect(hasWarmPromptCache(null, "openai", now)).toBe(false);
+  });
+});
+
+describe("activeModelCredential", () => {
+  const connections = [
+    { id: "a", provider: "acme", label: "Acme" },
+    { id: "a-pinned", provider: "acme", label: "Acme 2" },
+    { id: "b", provider: "other", label: "Other" },
+  ] as ModelCredential[];
+  const bot = { modelProvider: "acme", modelId: "fast", modelCredentialId: "a-pinned" };
+  const connectionFor = (modelProvider: string | null, modelId: string | null, error?: string) =>
+    activeModelCredential({
+      bot,
+      me,
+      credentials: connections,
+      run: { modelProvider, modelId, error },
+    })?.id ?? null;
+
+  it("opens the connection behind a run on another model, as a routine's can be", () => {
+    expect(connectionFor("other", "slow")).toBe("b");
+  });
+
+  it("keeps the bot's pinned connection when the run used the bot's model or none", () => {
+    expect(connectionFor("acme", "fast")).toBe("a-pinned");
+    expect(connectionFor(null, null)).toBe("a-pinned");
+  });
+
+  it("keeps the bot's connection when the run ended on a backup model", () => {
+    const failure = (status: "failed" | "skipped") =>
+      modelFallbackFailure("401 invalid key", [
+        { provider: "other", modelId: "slow", status, reason: "429" },
+      ]);
+    expect(connectionFor("other", "slow", failure("failed"))).toBe("a-pinned");
+    // A skipped backup never ran, so the run is still on the model it started on.
+    expect(connectionFor("other", "slow", failure("skipped"))).toBe("b");
+  });
+
+  it("offers no other connection when the run's provider is not connected", () => {
+    expect(connectionFor("gone", "slow")).toBeNull();
   });
 });

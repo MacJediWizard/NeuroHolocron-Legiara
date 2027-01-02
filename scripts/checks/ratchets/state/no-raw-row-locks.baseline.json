@@ -3,7 +3,7 @@
   "apps/api/src/auth/first-account-link.ts": 1,
   "apps/api/src/auth/user-devices.ts": 1,
   "apps/api/src/bots/bot-template-shares.ts": 2,
-  "apps/api/src/bots/bot-templates.ts": 3,
+  "apps/api/src/bots/bot-templates.ts": 2,
   "apps/api/src/bots/taught-skills.ts": 1,
   "apps/api/src/cli/space-transfer/transfer-delete.ts": 1,
   "apps/api/src/cli/space-transfer/transfer-selection.ts": 1,
