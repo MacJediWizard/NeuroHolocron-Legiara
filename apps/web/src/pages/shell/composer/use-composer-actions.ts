@@ -47,6 +47,7 @@ import {
 import { scheduleFocusPrompt } from "../../../lib/composer/focus-prompt";
 import {
   revokePendingAttachmentPreviews,
+  uploadPendingAttachments,
   usePendingAttachmentPreviewCleanup,
 } from "../../../lib/composer/pending-attachments";
 import type { PendingSend } from "../../../lib/composer/pending-send";
@@ -55,7 +56,7 @@ import {
   withoutDeliveredSends,
   withPendingSends,
 } from "../../../lib/composer/pending-send";
-import { canPrepareImage, prepareImage } from "../../../lib/composer/prepare-image";
+import { canPrepareImage } from "../../../lib/composer/prepare-image";
 import { uploadArtifactFile } from "../../../lib/pages/artifact-open";
 import type { PageSession } from "../../../lib/pages/pages";
 import { requestBrowserNotificationPermission } from "../../../lib/platform/browser-notifications";
@@ -729,16 +730,15 @@ export function useComposerActions({
           return mimeType;
         });
         const artifactIds = attachments.length
-          ? await Promise.all(
-              attachments.map(async (pending, index) => {
-                const existing = uploaded.get(pending.file);
-                if (existing) return existing;
-                const file = await prepareImage(pending.file);
+          ? await uploadPendingAttachments(
+              attachments,
+              uploaded,
+              (file, pending, index, sharedBytes) =>
                 // Stable per pending attachment, so a retry under a new send nonce
                 // (an edited draft) gets back the artifact this upload already made.
                 // Scoped to the target: a retry rerouted to a group uploads afresh
                 // rather than replaying another chat's artifact.
-                const artifact = await uploadArtifactFile(
+                uploadArtifactFile(
                   groupTarget ? { groupId: groupTarget } : { botId: botTarget! },
                   file,
                   {
@@ -748,10 +748,8 @@ export function useComposerActions({
                     ...(groupTarget || !expectedThreadId ? {} : { expectedThreadId }),
                   },
                   spaceId,
-                );
-                uploaded.set(pending.file, artifact.id);
-                return artifact.id;
-              }),
+                  sharedBytes,
+                ),
             )
           : [];
         const pointSources =
