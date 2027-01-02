@@ -21,7 +21,7 @@ class SenderPushTest {
   fun `a Rakazo push without a session is dropped instead of handed to Expo`() {
     assertEquals(
       PushDisposition.DROP,
-      SenderPush.disposition(push(), hasSession = { false }, openThread = { false }, foreground = { false }),
+      SenderPush.disposition(push(), hasSession = { false }, settings = { NotificationSettings() }, openThread = { false }, foreground = { false }),
     )
   }
 
@@ -29,7 +29,7 @@ class SenderPushTest {
   fun `a push with a session posts`() {
     assertEquals(
       PushDisposition.POST,
-      SenderPush.disposition(push(), hasSession = { true }, openThread = { false }, foreground = { false }),
+      SenderPush.disposition(push(), hasSession = { true }, settings = { NotificationSettings() }, openThread = { false }, foreground = { false }),
     )
   }
 
@@ -37,7 +37,7 @@ class SenderPushTest {
   fun `a message without the Rakazo push copy still goes to Expo without a session`() {
     assertEquals(
       PushDisposition.EXPO,
-      SenderPush.disposition(JSONObject(mapOf("kind" to "other")), hasSession = { false }, openThread = { false }, foreground = { false }),
+      SenderPush.disposition(JSONObject(mapOf("kind" to "other")), hasSession = { false }, settings = { NotificationSettings() }, openThread = { false }, foreground = { false }),
     )
   }
 
@@ -49,6 +49,7 @@ class SenderPushTest {
       SenderPush.disposition(
         JSONObject(mapOf("botId" to "bot", "threadId" to "thread", "kind" to "completion")),
         hasSession = { true },
+        settings = { NotificationSettings() },
         openThread = { false },
         foreground = { false },
       ),
@@ -68,15 +69,40 @@ class SenderPushTest {
   fun `an open thread and finished foreground work stay quiet`() {
     assertEquals(
       PushDisposition.DROP,
-      SenderPush.disposition(push(), hasSession = { true }, openThread = { true }, foreground = { false }),
+      SenderPush.disposition(push(), hasSession = { true }, settings = { NotificationSettings() }, openThread = { true }, foreground = { false }),
     )
     assertEquals(
       PushDisposition.DROP,
-      SenderPush.disposition(push("completion"), hasSession = { true }, openThread = { false }, foreground = { true }),
+      SenderPush.disposition(push("completion"), hasSession = { true }, settings = { NotificationSettings() }, openThread = { false }, foreground = { true }),
     )
     assertEquals(
       PushDisposition.POST,
-      SenderPush.disposition(push("completion"), hasSession = { true }, openThread = { false }, foreground = { false }),
+      SenderPush.disposition(push("completion"), hasSession = { true }, settings = { NotificationSettings() }, openThread = { false }, foreground = { false }),
+    )
+  }
+
+  @Test
+  fun `each Settings switch drops its own pushes and leaves the others posting`() {
+    val reply = push("completion").put("runId", "run").put("scheduled", false)
+    val reminder = push("help").put("attention", false).put("scheduled", false)
+    val routine = push("completion").put("runId", "run").put("scheduled", true)
+    val question = push("help")
+    val routineFailure = push("failure").put("scheduled", true)
+    val teammate = push("completion")
+    val fromOlderServer = push("completion").put("runId", "run")
+    fun dropped(settings: NotificationSettings) =
+      listOf(reply, reminder, routine, question, routineFailure, teammate, fromOlderServer).filter {
+        SenderPush.disposition(it, hasSession = { true }, settings = { settings }, openThread = { false }, foreground = { false }) ==
+          PushDisposition.DROP
+      }
+
+    assertEquals(emptyList<JSONObject>(), dropped(NotificationSettings()))
+    assertEquals(listOf(reply, reminder), dropped(NotificationSettings(messages = false)))
+    assertEquals(listOf(routine), dropped(NotificationSettings(scheduledTasks = false)))
+    assertEquals(listOf(question, routineFailure), dropped(NotificationSettings(needsAttention = false)))
+    assertEquals(
+      listOf(reply, reminder, routine, fromOlderServer),
+      dropped(NotificationSettings(messages = false, scheduledTasks = false)),
     )
   }
 }

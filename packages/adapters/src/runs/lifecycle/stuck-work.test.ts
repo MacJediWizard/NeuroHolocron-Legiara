@@ -178,6 +178,7 @@ describe("reconcileStuckWork", () => {
         botId: "bot-1",
         threadId: "thread-1",
         attention: false,
+        scheduled: false,
         sender: expect.objectContaining({ botId: "bot-1", name: "Ada" }),
       },
       expect.objectContaining({ spaceId: "space-1", userId: "user-1" }),
@@ -436,7 +437,7 @@ describe("reconcileStuckWork", () => {
   });
 
   it("still reminds a group thread when finish notices are off", async () => {
-    const run = candidate("queued", 5);
+    const run = { ...candidate("queued", 5), trigger: "routine" };
     run.bot.notifyOnFinish = false;
     run.thread.groupId = "group-1";
     const prisma = noticePrisma(run, []);
@@ -446,7 +447,7 @@ describe("reconcileStuckWork", () => {
     await reconcileStuckWork({ prisma, jobs, notifications: provider, now, batchSize: 100 });
 
     expect(send).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "help", title: "Ada is still queued" }),
+      expect.objectContaining({ kind: "help", title: "Ada is still queued", scheduled: true }),
       expect.anything(),
     );
   });

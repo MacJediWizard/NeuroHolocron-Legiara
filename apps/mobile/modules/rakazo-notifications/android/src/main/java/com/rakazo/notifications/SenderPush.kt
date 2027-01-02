@@ -31,6 +31,9 @@ internal object SenderPush {
   /** Its own ID per thread, as Expo's had, so the poller's fallback post never replaces it. */
   fun notificationId(threadId: String) = "push:$threadId".hashCode()
 
+  private fun asksToAct(data: JSONObject): Boolean =
+    data.optString("kind") in setOf("help", "takeover", "failure") && data.optBoolean("attention", true)
+
   /**
    * Decides a message push without Android calls, so the policy stays unit-testable. A Rakazo
    * push with no stored session belongs to an account that signed out or left for another
@@ -39,6 +42,7 @@ internal object SenderPush {
   fun disposition(
     data: JSONObject,
     hasSession: () -> Boolean,
+    settings: () -> NotificationSettings,
     openThread: () -> Boolean,
     foreground: () -> Boolean,
   ): PushDisposition {
@@ -49,7 +53,18 @@ internal object SenderPush {
     if (openThread()) return PushDisposition.DROP
     // Matches the app's foreground handler: finished work is already on screen.
     if (data.optString("kind") == "completion" && foreground()) return PushDisposition.DROP
-    return PushDisposition.POST
+    // The switches in Settings, sorted the way the poller sorts runs.
+    val switches = settings()
+    val wanted = when {
+      asksToAct(data) -> switches.needsAttention
+      data.optBoolean("scheduled") -> switches.scheduledTasks
+      // No run behind it, such as a teammate's message, so it is not an agent's reply.
+      data.optString("kind") == "completion" && data.optString("runId").isBlank() -> true
+      // A server too old to say which one it is: a repeat is better than a lost message.
+      !data.has("scheduled") -> switches.messages || switches.scheduledTasks
+      else -> switches.messages
+    }
+    return if (wanted) PushDisposition.POST else PushDisposition.DROP
   }
 
   fun present(context: Context, data: JSONObject): Boolean {
@@ -58,6 +73,7 @@ internal object SenderPush {
       disposition(
         data,
         { NotificationStorage(context).token.isNotBlank() },
+        { NotificationStorage(context).settings },
         { RakazoNotificationService.isOpenThread(data.optString("botId"), data.optString("threadId")) },
         { foreground },
       )
@@ -88,8 +104,7 @@ internal object SenderPush {
     // Like the app's foreground handler, a push that arrives while the app is open stays quiet.
     val channel = when {
       foreground && Build.VERSION.SDK_INT < 31 -> Channels.LIVE
-      data.optString("kind") in setOf("help", "takeover", "failure") &&
-        data.optBoolean("attention", true) -> Channels.ATTENTION
+      asksToAct(data) -> Channels.ATTENTION
       else -> Channels.MESSAGES
     }
     createRakazoChannels(context)

@@ -43,6 +43,7 @@ const STUCK_CANDIDATE_SELECT = {
   botId: true,
   userId: true,
   taskId: true,
+  trigger: true,
   bot: {
     select: {
       name: true,
@@ -67,6 +68,7 @@ type StuckCandidate<Status extends ExpirableWaitStatus = StuckWorkStatus> = {
   botId: string;
   userId: string;
   taskId: string;
+  trigger?: string;
   bot: {
     name: string;
     color: string;
@@ -200,6 +202,7 @@ function readyStuckRun(
     botId: run.botId,
     userId: run.userId,
     taskId: run.taskId,
+    trigger: run.trigger,
     bot: run.bot,
     thread: run.thread,
   };
@@ -556,6 +559,7 @@ async function sendStuckNotice(
   try {
     const notice = {
       ...message,
+      scheduled: run.trigger === "routine",
       sender: await notificationIdentity({ id: run.botId, ...run.bot }),
       ...notificationChat(message.kind, run.thread.groupId, run.thread.externalConversationId),
     };

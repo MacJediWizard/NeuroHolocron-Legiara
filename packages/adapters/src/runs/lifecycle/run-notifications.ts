@@ -255,7 +255,7 @@ export async function notifyRun(
   await deliverChatNotice(deps, {
     spaceId: run.spaceId,
     recipients,
-    message,
+    message: { ...message, scheduled: run.trigger === "routine" },
     groupId: notice.groupId,
     externalConversationId: notice.externalConversationId,
     bot: notice.bot,
