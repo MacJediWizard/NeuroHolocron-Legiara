@@ -689,7 +689,7 @@ export const Transcript = memo(function Transcript({
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1">
+    <div className="@container/transcript relative flex min-h-0 flex-1">
       <ImageGalleryProvider images={galleryImages}>
         <div
           ref={scrollRef}

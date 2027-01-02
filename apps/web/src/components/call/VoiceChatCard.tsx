@@ -88,7 +88,7 @@ export function VoiceChatCard({
       data-testid="voice-chat-card"
       data-call-status={request?.status}
       className={cn(
-        "w-full max-w-[min(74%,calc(100%_-_6rem))]",
+        "w-full max-w-[min(74%,calc(100%_-_6rem))] @max-[36rem]/transcript:max-w-[88%]",
         // The user's own call sits on their side; the bot's call on the bot's.
         request ? "me-auto" : "ms-auto",
       )}
