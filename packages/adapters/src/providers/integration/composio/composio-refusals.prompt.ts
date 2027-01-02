@@ -12,5 +12,9 @@ export const ACCESS_RECOVERY: Record<AccessRefusal, string> = {
     "The provider is limiting requests; try again in a few minutes. Reconnecting will not help.",
 };
 
+/** Appended to the error of a call that was sent and got no definite answer. */
+export const MAY_HAVE_RUN_WARNING =
+  "This call may have run. If it sends or changes something, check before calling it again.";
+
 export const CALENDAR_READ_ONLY_DETAIL =
   "This calendar is read-only for the account; choose one it can edit.";
