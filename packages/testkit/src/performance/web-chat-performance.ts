@@ -446,18 +446,35 @@ async function measureOpenScrollAndStream(bench: Bench, account: Account, thread
   }
 }
 
-/** Clicks "Load earlier messages" and times it until the new rows are drawn; null once none are left. */
+/**
+ * Clicks "Load earlier messages" and times it until the new rows are drawn; null once none are
+ * left. A windowed transcript mounts only rows near the viewport, so there the list grows taller
+ * instead of gaining rows.
+ */
 const LOAD_OLDER_PAGE = `(async () => {
-  const button = document.querySelector('[data-testid="transcript"] button[aria-label="Load earlier messages"]');
+  const transcript = document.querySelector('[data-testid="transcript"]');
+  const button = transcript.querySelector('button[aria-label="Load earlier messages"]');
   if (!button) return null;
-  const count = () => document.querySelectorAll('[data-testid="transcript"] [data-message-id]').length;
-  const before = count();
+  const size = () => {
+    const list = transcript.querySelector('[data-testid="transcript-virtual-list"]');
+    return list
+      ? "virtual:" + list.offsetHeight
+      : "rows:" + transcript.querySelectorAll("[data-message-id]").length;
+  };
+  const grew = (was, now) => {
+    const [wasKind, wasValue] = was.split(":");
+    const [nowKind, nowValue] = now.split(":");
+    return wasKind !== nowKind || Number(nowValue) > Number(wasValue);
+  };
+  const before = size();
   const started = performance.now();
   button.click();
-  await new Promise((resolve) => {
+  await new Promise((resolve, reject) => {
     const check = () => {
-      if (count() > before) requestAnimationFrame(() => resolve());
-      else requestAnimationFrame(check);
+      if (grew(before, size())) requestAnimationFrame(() => resolve());
+      else if (performance.now() - started > 30000) {
+        reject(new Error("Load earlier messages drew no new rows within 30s"));
+      } else requestAnimationFrame(check);
     };
     requestAnimationFrame(check);
   });
