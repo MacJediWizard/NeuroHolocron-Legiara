@@ -4,6 +4,7 @@ import {
   GROK_BOT_EXPORT_PATH,
   RAKAZO_BOT_EXPORT_PATH,
 } from "@rakazo/contracts";
+import { renameSkillMd } from "@rakazo/core";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentImportServices } from "./agent-import.js";
 import {
@@ -150,6 +151,109 @@ describe("after the import commits", () => {
     ).resolves.toBe(bot);
     expect(writeModelKey).toHaveBeenCalledTimes(1);
     expect(afterModelKey).not.toHaveBeenCalled();
+  });
+});
+
+describe("importing a skill the user already has", () => {
+  const skill = "---\nname: garden\ndescription: Plan a garden.\n---\n\nSow in spring.\n";
+  const edited = { id: "skill-1", name: "garden", content: `${skill}Water daily.\n` };
+  const copy = { id: "skill-2", name: "garden-3", content: renameSkillMd(skill, "garden-3") };
+  const filesWith = (content: string) => [
+    { path: ".hermes/SOUL.md", content: "Direct.\n" },
+    { path: ".hermes/skills/garden/SKILL.md", content },
+    {
+      path: ".hermes/cron/jobs.json",
+      content: JSON.stringify({
+        jobs: [
+          {
+            id: "a",
+            name: "weekly",
+            prompt: "Run @garden",
+            schedule: { kind: "cron", expr: "0 9 * * 1" },
+          },
+        ],
+      }),
+    },
+  ];
+
+  async function importBeside(existing: (typeof edited)[], text = skill, atWrite = existing) {
+    const files = filesWith(text);
+    const created: unknown[] = [];
+    const prompts: string[] = [];
+    const base = fakeDb() as unknown as Record<string, unknown>;
+    const db = new Proxy(base, {
+      get: (target, name: string) => {
+        if (name !== "agentSkill") return target[name];
+        return {
+          findMany: async ({ where }: { where: { id?: unknown } }) =>
+            where.id ? atWrite : existing,
+          create: async ({ data }: { data: { name: string } }) => {
+            created.push(data.name);
+            return data;
+          },
+        };
+      },
+    }) as never;
+    const deps = services({
+      prisma: db,
+      createBot: async (_actor, request) => {
+        await request.seed(db, bot.id);
+        return bot;
+      },
+      routineRowData: (_actor, routine) => {
+        prompts.push(routine.prompt);
+        return { ...routine } as never;
+      },
+    });
+    const plan = await previewAgentImport(deps, actor, {
+      files,
+      includeSecrets: false,
+      skillFiles: {},
+    });
+    await createImportedBot(
+      deps,
+      actor,
+      AgentImportCreateInput.parse({
+        files,
+        name: "Imported",
+        selection: {
+          instructions: [],
+          memory: [],
+          skills: plan.skills.map((item) => item.id),
+          routines: plan.routines.map((item) => item.id),
+        },
+      }),
+    );
+    return { listed: plan.skills.map((item) => item.name), created, prompts };
+  }
+
+  it("uses the unchanged copy, even a renamed one, instead of adding another", async () => {
+    await expect(importBeside([edited, copy])).resolves.toEqual({
+      listed: [],
+      created: [],
+      prompts: ["Run @garden-3"],
+    });
+  });
+
+  it("uses a copy saved exactly as it came, with its name in quotes", async () => {
+    const quoted = skill.replace("name: garden", 'name: "garden"');
+    await expect(
+      importBeside([{ id: "skill-1", name: "garden", content: quoted }], quoted),
+    ).resolves.toMatchObject({ listed: [], prompts: ["Run @garden"] });
+  });
+
+  it("refuses when the reused copy changed before the write", async () => {
+    await expect(
+      importBeside([copy], skill, [{ ...copy, content: edited.content }]),
+    ).rejects.toMatchObject({ kind: "CONFLICT" });
+  });
+
+  it("adds it under a free name when theirs differs", async () => {
+    await expect(importBeside([edited])).resolves.toEqual({
+      listed: ["garden-2"],
+      created: ["garden-2"],
+      prompts: ["Run @garden-2"],
+    });
   });
 });
 
