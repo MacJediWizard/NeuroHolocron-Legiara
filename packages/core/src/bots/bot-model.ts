@@ -6,7 +6,11 @@ import type {
   ThinkingLevel,
   ThreadMessage,
 } from "@rakazo/contracts";
-import { modelRoleConnectionId, OPENAI_COMPATIBLE_PROVIDER_ID } from "@rakazo/contracts";
+import {
+  canonicalPiProviderId,
+  modelRoleConnectionId,
+  OPENAI_COMPATIBLE_PROVIDER_ID,
+} from "@rakazo/contracts";
 import { isDurableMessage } from "../messages/message-pages.js";
 import { selectableMessageText } from "../messages/message-text.js";
 import { modelMark } from "../models/model-marks.js";
@@ -20,6 +24,7 @@ import {
   resolveSelectableModelId,
 } from "../models/model-providers.js";
 import { modelDefaultThinkingLevel, modelThinkingLevels } from "../models/model-settings-form.js";
+import { parseModelFallbackFailure } from "../runs/run-error.js";
 
 /** The picker key of a bot's own model, with the connection it was pinned to; "" when it has none. */
 export function botModelKey(bot: {
@@ -58,26 +63,58 @@ export function effectiveBotModelKey(
 
 /**
  * The connection backing a bot's active model (its own choice, or the space default when it
- * follows it), or null when none matches.
+ * follows it), or null when none matches. A failed run on another model, as a routine's can be,
+ * gets the connection behind that model instead, unless it ended on a backup: its error is then
+ * about the model it started on.
  */
 export function activeModelCredential<
-  T extends Pick<ModelCredential, "id" | "provider" | "reconnectRequired">,
+  T extends Pick<ModelCredential, "id" | "provider" | "label" | "reconnectRequired">,
 >({
   bot,
   me,
   credentials,
+  run,
 }: {
-  bot?: { modelProvider?: string | null; modelCredentialId?: string | null } | null;
-  me?: { defaultProvider?: string | null; defaultCredentialId?: string | null } | null;
+  bot?: {
+    modelProvider?: string | null;
+    modelId?: string | null;
+    modelCredentialId?: string | null;
+  } | null;
+  me?: {
+    defaultProvider?: string | null;
+    defaultModel?: string | null;
+    defaultCredentialId?: string | null;
+  } | null;
   credentials?: readonly T[] | null;
+  run?: {
+    modelProvider?: string | null;
+    modelId?: string | null;
+    error?: string | null;
+  } | null;
 }): T | null {
   if (!credentials?.length) return null;
+  const provider = bot?.modelProvider ?? me?.defaultProvider ?? null;
+  const modelId = bot?.modelProvider ? bot.modelId : me?.defaultModel;
+  const endedOnBackup = parseModelFallbackFailure(run?.error ?? "")?.backups.some(
+    ({ status, provider: used, modelId: id }) =>
+      status === "failed" && used === run?.modelProvider && id === run.modelId,
+  );
+  // A run keeps the stored provider id; the bot and the Space default report the current one.
+  if (
+    run?.modelProvider &&
+    run.modelId &&
+    !endedOnBackup &&
+    (run.modelId !== modelId ||
+      canonicalPiProviderId(run.modelProvider) !== canonicalPiProviderId(provider ?? ""))
+  ) {
+    const choice = { provider: run.modelProvider, modelId: run.modelId };
+    return connectionForModelChoice(credentials, choice) ?? null;
+  }
   const credentialId = bot?.modelProvider ? bot.modelCredentialId : me?.defaultCredentialId;
   if (credentialId) {
     const direct = credentials.find((entry) => entry.id === credentialId);
     if (direct) return direct;
   }
-  const provider = bot?.modelProvider ?? me?.defaultProvider ?? null;
   if (!provider) return null;
   return (
     credentials.find((entry) => entry.provider === provider && entry.reconnectRequired) ??

@@ -136,8 +136,9 @@ export const ChatComposerArea = memo(function ChatComposerArea({
     openModelsProvider,
   );
   const activeCredential = useMemo(
-    () => (inGroup ? null : activeModelCredential({ bot: active, me, credentials })),
-    [inGroup, active, me, credentials],
+    () =>
+      inGroup ? null : activeModelCredential({ bot: active, me, credentials, run: failedRun }),
+    [inGroup, active, me, credentials, failedRun],
   );
   const modelConnection = useMemo(
     () =>

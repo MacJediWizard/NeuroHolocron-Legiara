@@ -84,7 +84,7 @@ export function useThreadRunError(
   ).data;
   const activeCredential = thread.groupId
     ? null
-    : activeModelCredential({ bot: activeBot, me, credentials });
+    : activeModelCredential({ bot: activeBot, me, credentials, run });
   const summary = signIn.summary ?? hoursOut?.summary;
   const normalizedRunError = classified && summary ? { ...classified, summary } : classified;
   const label = needsPlan
