@@ -167,6 +167,7 @@ export class AppTriggerService {
   }
 
   async listAccounts(actor: { spaceId: string; userId: string }) {
+    const listedByProvider = new Map<string, Set<string>>();
     for (const provider of this.registry.list()) {
       if (!provider.listConnectedAccounts) continue;
       const providerId = provider.describe().id;
@@ -175,6 +176,10 @@ export class AppTriggerService {
         provider.listConnectedAccounts({ spaceId: actor.spaceId, userId: actor.userId }),
       );
       if (!discovered) continue;
+      listedByProvider.set(
+        providerId,
+        new Set(discovered.map((account) => `${account.app}\0${account.externalAccountId}`)),
+      );
       for (const account of discovered) {
         const ciphertext = await this.sealCredentials(
           actor.spaceId,
@@ -207,7 +212,7 @@ export class AppTriggerService {
         });
       }
     }
-    return this.prisma.externalTriggerAccount.findMany({
+    const accounts = await this.prisma.externalTriggerAccount.findMany({
       where: { spaceId: actor.spaceId, userId: actor.userId },
       orderBy: [{ createdAt: "asc" }],
       select: {
@@ -219,6 +224,12 @@ export class AppTriggerService {
         createdAt: true,
       },
     });
+    // A disconnected account keeps its row, so it goes after the ones its provider still lists.
+    const isUnlisted = (account: (typeof accounts)[number]) =>
+      listedByProvider
+        .get(account.provider)
+        ?.has(`${account.app}\0${account.externalAccountId}`) === false;
+    return accounts.sort((a, b) => Number(isUnlisted(a)) - Number(isUnlisted(b)));
   }
 
   private signOAuthState(payload: Omit<z.infer<typeof OAuthState>, "nonce">): string {

@@ -83,6 +83,8 @@ export interface PipedreamTriggersClient {
     Array<{
       id: string;
       name?: string;
+      healthy?: boolean;
+      dead?: boolean;
       app?: { name_slug?: string };
     }>
   >;
@@ -241,7 +243,7 @@ export class HttpPipedreamTriggersClient implements PipedreamTriggersClient {
   async listConnectedAccounts(userId: string, signal?: AbortSignal) {
     const query = new URLSearchParams({ external_user_id: userId });
     const res = await this.request<{
-      data?: Array<{ id: string; name?: string; app?: { name_slug?: string } }>;
+      data?: Awaited<ReturnType<PipedreamTriggersClient["listConnectedAccounts"]>>;
     }>(`/v1/connect/${encodeURIComponent(this.config.projectId)}/accounts?${query}`, { signal });
     return res.data ?? [];
   }
@@ -350,17 +352,21 @@ export class PipedreamTriggerProvider implements AppTriggerProvider {
       userId: input.userId,
     });
     const accounts = await this.client.listConnectedAccounts(externalUserId);
-    return accounts
-      .filter((item) => Boolean(item.id && item.app?.name_slug))
-      .map((item) => {
-        const app = item.app!.name_slug!.trim().toLowerCase();
-        return {
-          app,
-          externalAccountId: item.id,
-          label: item.name?.trim() || `${app} (${item.id.slice(0, 8)})`,
-          credentials: { externalUserId },
-        };
-      });
+    return (
+      accounts
+        .filter((item) => Boolean(item.id && item.app?.name_slug))
+        // As for tools: an account that lost its access cannot receive events either.
+        .filter((item) => item.healthy !== false && item.dead !== true)
+        .map((item) => {
+          const app = item.app!.name_slug!.trim().toLowerCase();
+          return {
+            app,
+            externalAccountId: item.id,
+            label: item.name?.trim() || `${app} (${item.id.slice(0, 8)})`,
+            credentials: { externalUserId },
+          };
+        })
+    );
   }
 
   async subscribe(input: AppTriggerSubscribeInput): Promise<AppTriggerSubscriptionResult> {

@@ -179,6 +179,35 @@ describe("AppTriggerService", () => {
     expect(updates).toEqual([{ id: "t-2", cursor: "100" }]);
   });
 
+  it("lists an account the provider no longer reports after the live ones", async () => {
+    const listConnectedAccounts = vi.fn(async () => [
+      { app: "gmail", externalAccountId: "new", label: "new" },
+    ]);
+    const registry = new AppTriggerRegistry().register(fakeProvider({ listConnectedAccounts }));
+    const row = (externalAccountId: string) => ({
+      provider: "gmail",
+      app: "gmail",
+      externalAccountId,
+    });
+    const prisma = {
+      externalTriggerAccount: {
+        upsert: vi.fn(async () => undefined),
+        findMany: vi.fn(async () => [row("old"), row("new")]),
+      },
+    } as unknown as PrismaClient;
+    const service = new AppTriggerService(prisma, registry, {
+      encryptionKey: KEY,
+      apiOrigin: "https://api.example.test",
+    });
+    const actor = { spaceId: "space-1", userId: "user-1" };
+
+    expect(await service.listAccounts(actor)).toEqual([row("new"), row("old")]);
+
+    // Without an answer nothing is known to be gone, so the order stays.
+    listConnectedAccounts.mockRejectedValueOnce(new Error("Unavailable"));
+    expect(await service.listAccounts(actor)).toEqual([row("old"), row("new")]);
+  });
+
   it("fences untrusted app trigger payloads with INBOUND_PAYLOAD_TAG", () => {
     const prompt = formatAppTriggerPrompt({
       provider: "gmail",
