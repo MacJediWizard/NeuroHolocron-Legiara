@@ -77,7 +77,7 @@ export function ThreadWorkingFooter({
       accessible
       accessibilityLabel={`${working}. ${label}`}
       accessibilityRole="text"
-      style={{ minHeight: 40, marginTop: 12, justifyContent: "center" }}
+      style={{ marginTop: 12, justifyContent: "center" }}
     >
       <ActivityMark bots={bots} atBottom={atBottom} label={label} />
     </View>

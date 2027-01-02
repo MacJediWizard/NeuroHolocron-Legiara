@@ -11,7 +11,7 @@ import type { ThreadListScroll } from "../../lib/thread/scroll/thread-list-scrol
 import { useThreadListScroll } from "../../lib/thread/scroll/thread-list-scroll";
 import { latestThreadRowKey } from "../../lib/thread/scroll/thread-scroll";
 import type { ThreadHistory } from "../../lib/thread/thread-history";
-import { ThreadMessageList } from "./thread-message-list";
+import { buildThreadListKeyMap, ThreadMessageList } from "./thread-message-list";
 
 const native = vi.hoisted(() => ({
   os: "ios",
@@ -352,5 +352,99 @@ it("keeps a used row mounted in its chat, not one a scroll dragged over", async 
 
   await show("thread-2");
   expect(native.legend?.alwaysRender).toEqual({ keys: [] });
+  await act(async () => root.unmount());
+});
+
+it("shares key and item type between an optimistic send and its echoed user message", async () => {
+  const unsent = {
+    kind: "unsentSend" as const,
+    attempt: { clientNonce: "nonce-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const echoed = {
+    kind: "message" as const,
+    message: { id: "msg-1", role: "user", clientNonce: "nonce-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const other = {
+    kind: "message" as const,
+    message: { id: "msg-2", role: "bot" },
+  } as unknown as ListProps["liveItems"][number];
+
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(createElement(ThreadMessageList, listProps({ liveItems: [other, unsent] }))),
+  );
+  const keyExtractorBefore = native.legend?.keyExtractor as (item: unknown) => string;
+  const itemTypeBefore = native.legend?.getItemType as (item: unknown) => string;
+  const keyBefore = keyExtractorBefore(unsent);
+  const typeBefore = itemTypeBefore(unsent);
+
+  await act(async () =>
+    root.render(createElement(ThreadMessageList, listProps({ liveItems: [other, echoed] }))),
+  );
+  const keyExtractorAfter = native.legend?.keyExtractor as (item: unknown) => string;
+  const itemTypeAfter = native.legend?.getItemType as (item: unknown) => string;
+  const keyAfter = keyExtractorAfter(echoed);
+  const typeAfter = itemTypeAfter(echoed);
+
+  expect(keyBefore).toBe("send:nonce-1");
+  expect(keyAfter).toBe(keyBefore);
+  expect(typeBefore).toBe("message:user");
+  expect(typeAfter).toBe(typeBefore);
+
+  // If an unsent attempt and a persisted message coexist with the same nonce, keys stay distinct.
+  const collisionKeys = buildThreadListKeyMap([echoed, unsent]);
+  expect(collisionKeys.get(unsent)).toBe("send:nonce-1");
+  expect(collisionKeys.get(echoed)).toBe("msg-1");
+  await act(async () => root.unmount());
+});
+
+it("shares key and item type across working indicator, streaming progress, and persisted bot reply", async () => {
+  const working = {
+    kind: "working" as const,
+    runId: "run-1",
+    bots: [{ id: "bot-1", color: "#f60" }],
+    label: "Thinking…",
+    atBottom: true,
+  } as unknown as ListProps["liveItems"][number];
+  const streaming = {
+    kind: "message" as const,
+    message: { id: "progress:run-1", role: "bot", runId: "run-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const persisted = {
+    kind: "message" as const,
+    message: { id: "msg-bot-1", role: "bot", runId: "run-1" },
+  } as unknown as ListProps["liveItems"][number];
+  const secondPersisted = {
+    kind: "message" as const,
+    message: { id: "msg-bot-2", role: "bot", runId: "run-1" },
+  } as unknown as ListProps["liveItems"][number];
+
+  const root = createRoot(container);
+  const renderAndRead = async (
+    items: ListProps["liveItems"],
+    target: ListProps["liveItems"][number],
+  ) => {
+    await act(async () =>
+      root.render(createElement(ThreadMessageList, listProps({ liveItems: items }))),
+    );
+    const keyExtractor = native.legend?.keyExtractor as (item: unknown) => string;
+    const itemType = native.legend?.getItemType as (item: unknown) => string;
+    return { key: keyExtractor(target), type: itemType(target) };
+  };
+
+  const workingResult = await renderAndRead([working], working);
+  const streamingResult = await renderAndRead([streaming], streaming);
+  const persistedResult = await renderAndRead([persisted], persisted);
+
+  expect(workingResult).toEqual({ key: "run:run-1", type: "message:bot" });
+  expect(streamingResult).toEqual({ key: "run:run-1", type: "message:bot" });
+  expect(persistedResult).toEqual({ key: "run:run-1", type: "message:bot" });
+
+  // Multi-message runs keep the first persisted reply's key stable while giving follow-ups distinct keys.
+  const multiKeys = buildThreadListKeyMap([persisted, secondPersisted, streaming, working]);
+  expect(multiKeys.get(persisted)).toBe("run:run-1");
+  expect(multiKeys.get(secondPersisted)).toBe("msg-bot-2");
+  expect(multiKeys.get(streaming)).toBe("progress:run-1");
+  expect(multiKeys.get(working)).toBe("working:run-1");
   await act(async () => root.unmount());
 });

@@ -14,10 +14,25 @@ import {
   ThreadMediaViewportIdleCheck,
   threadMediaViewport,
 } from "../../lib/thread/scroll/thread-media-viewport";
+import type { SendAttempt } from "../../lib/thread/send/thread-feedback";
 import type { useThreadPaging } from "../../lib/thread/thread-paging";
+import type { ActivityMarkBot } from "../bots/activity-mark";
 import { TAP_SLOP } from "../ui/drag-safe-pressable";
 import { JumpToLatestButton } from "./thread-list-controls";
 import { ThreadScrollSurface } from "./thread-scroll-surface";
+
+export type ThreadWorkingItem = {
+  kind: "working";
+  runId?: string;
+  bots: ReadonlyArray<ActivityMarkBot & { name?: string }>;
+  label: string;
+  atBottom: boolean;
+};
+
+export type ThreadListItem =
+  | ThreadItem<MobileMessage>
+  | { kind: "unsentSend"; attempt: SendAttempt }
+  | ThreadWorkingItem;
 
 const styles = StyleSheet.create({
   // Full screen width. Column padding stays on the content so the indicator
@@ -30,13 +45,80 @@ const liveMaintainScrollAtEnd = {
   on: { dataChange: true, itemLayout: true, layout: true },
 } as const;
 
-function threadItemKey(item: ThreadItem<MobileMessage>) {
-  return item.kind === "voiceChat" ? item.key : item.message.id;
+/**
+ * Keeps LegendList keys stable across live transitions so rows swap in place without flashing:
+ * - optimistic send -> echoed user message (`send:<clientNonce>`)
+ * - working indicator -> streaming `progress:` -> first persisted bot reply (`run:<runId>`)
+ */
+export function buildThreadListKeyMap(
+  items: readonly ThreadListItem[],
+): ReadonlyMap<ThreadListItem, string> {
+  const claimedNonces = new Set<string>();
+  const firstBotByRun = new Map<string, ThreadListItem>();
+  const progressRuns = new Set<string>();
+  for (const item of items) {
+    if (item.kind === "unsentSend") {
+      claimedNonces.add(item.attempt.clientNonce);
+    } else if (item.kind === "message" && item.message.role === "bot" && item.message.runId) {
+      if (item.message.id.startsWith("progress:")) {
+        progressRuns.add(item.message.runId);
+      } else if (!firstBotByRun.has(item.message.runId)) {
+        firstBotByRun.set(item.message.runId, item);
+      }
+    }
+  }
+  const keys = new Map<ThreadListItem, string>();
+  for (const item of items) {
+    if (item.kind === "voiceChat") {
+      keys.set(item, item.key);
+    } else if (item.kind === "unsentSend") {
+      keys.set(item, `send:${item.attempt.clientNonce}`);
+    } else if (item.kind === "working") {
+      const { runId } = item;
+      keys.set(
+        item,
+        runId && !firstBotByRun.has(runId) && !progressRuns.has(runId)
+          ? `run:${runId}`
+          : runId
+            ? `working:${runId}`
+            : "working",
+      );
+    } else {
+      const { message } = item;
+      if (
+        message.role === "user" &&
+        message.clientNonce &&
+        !claimedNonces.has(message.clientNonce)
+      ) {
+        claimedNonces.add(message.clientNonce);
+        keys.set(item, `send:${message.clientNonce}`);
+      } else if (message.role === "bot" && message.runId) {
+        if (message.id.startsWith("progress:")) {
+          keys.set(item, firstBotByRun.has(message.runId) ? message.id : `run:${message.runId}`);
+        } else if (firstBotByRun.get(message.runId) === item) {
+          keys.set(item, `run:${message.runId}`);
+        } else {
+          keys.set(item, message.id);
+        }
+      } else {
+        keys.set(item, message.id);
+      }
+    }
+  }
+  return keys;
 }
 
-function threadItemType(item: ThreadItem<MobileMessage>): string {
+function fallbackItemKey(item: ThreadListItem): string {
+  if (item.kind === "voiceChat") return item.key;
+  if (item.kind === "unsentSend") return `send:${item.attempt.clientNonce}`;
+  if (item.kind === "working") return item.runId ? `working:${item.runId}` : "working";
+  return item.message.id;
+}
+
+function threadItemType(item: ThreadListItem): string {
   if (item.kind === "voiceChat") return "voiceChat";
-  if (item.message.id.startsWith("progress:")) return "message:progress";
+  if (item.kind === "unsentSend") return "message:user";
+  if (item.kind === "working") return "message:bot";
   return item.message.role === "user" ? "message:user" : "message:bot";
 }
 
@@ -59,6 +141,7 @@ export function ThreadMessageList({
   loadEarlierControl,
   failedSendBubbles,
   errorNotice,
+  pendingVideoCards,
   workingFooter,
   loadingNewer,
   showLatest,
@@ -72,8 +155,8 @@ export function ThreadMessageList({
   /** Message inset. Applied to the content, never the scroll view frame. */
   columnPadding: ThreadColumnPadding;
   visibleMessages: MobileMessage[];
-  liveItems: ThreadItem<MobileMessage>[];
-  renderItem: (info: LegendListRenderItemProps<ThreadItem<MobileMessage>>) => ReactElement | null;
+  liveItems: ThreadListItem[];
+  renderItem: (info: LegendListRenderItemProps<ThreadListItem>) => ReactElement | null;
   renderMessageRow: (
     message: MobileMessage,
     options?: { enableJump?: boolean; index?: number },
@@ -82,6 +165,7 @@ export function ThreadMessageList({
   loadEarlierControl: ReactElement | null;
   failedSendBubbles: ReactNode;
   errorNotice: ReactNode;
+  pendingVideoCards?: ReactNode;
   workingFooter: ReactNode;
   loadingNewer: boolean;
   showLatest: () => void;
@@ -115,15 +199,19 @@ export function ThreadMessageList({
     }),
     [listHandlers, mediaViewport],
   );
+  const itemKeyMap = useMemo(() => buildThreadListKeyMap(liveItems), [liveItems]);
+  const keyExtractor = useCallback(
+    (item: ThreadListItem) => itemKeyMap.get(item) ?? fallbackItemKey(item),
+    [itemKeyMap],
+  );
   const listFooter = useMemo(
     () => (
       <View onLayout={() => scroll.performScroll(behavior.current.onLayout())}>
         {errorNotice}
-        {failedSendBubbles}
-        {workingFooter}
+        {pendingVideoCards}
       </View>
     ),
-    [scroll, behavior, errorNotice, failedSendBubbles, workingFooter],
+    [scroll, behavior, errorNotice, pendingVideoCards],
   );
   const listContentStyle = useMemo(
     () => ({
@@ -139,9 +227,9 @@ export function ThreadMessageList({
   const [used, setUsed] = useState({ threadKey, keys: [] as string[] });
   const touchStart = useRef({ x: 0, y: 0 });
   const renderListRow = useCallback(
-    (info: LegendListRenderItemProps<ThreadItem<MobileMessage>>) => {
+    (info: LegendListRenderItemProps<ThreadListItem>) => {
       const keepRow = () => {
-        const key = threadItemKey(info.item);
+        const key = keyExtractor(info.item);
         setUsed((last) => {
           const keys = last.threadKey === threadKey ? last.keys : [];
           return keys.includes(key) ? last : { threadKey, keys: [...keys, key] };
@@ -163,7 +251,7 @@ export function ThreadMessageList({
         </View>
       );
     },
-    [renderItem, threadKey],
+    [keyExtractor, renderItem, threadKey],
   );
 
   return (
@@ -202,7 +290,10 @@ export function ThreadMessageList({
               {pinnedNewerCursor === null ? failedSendBubbles : null}
               {errorNotice}
               {pinnedNewerCursor === null ? (
-                workingFooter
+                <>
+                  {pendingVideoCards}
+                  {workingFooter}
+                </>
               ) : loadingNewer ? (
                 <ActivityIndicator color={tokens.mutedForeground} style={{ marginVertical: 12 }} />
               ) : null}
@@ -215,7 +306,7 @@ export function ThreadMessageList({
               dataKey={threadKey}
               ref={scroll.list}
               data={liveItems}
-              keyExtractor={threadItemKey}
+              keyExtractor={keyExtractor}
               getItemType={threadItemType}
               // Track only cross-row state that affects settled cells, avoiding full-list redraws on every stream chunk.
               extraData={extraData ?? renderMessageRow}
