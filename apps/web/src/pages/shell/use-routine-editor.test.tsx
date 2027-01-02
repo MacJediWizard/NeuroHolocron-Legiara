@@ -154,6 +154,27 @@ it("saves a copy in the zone of the routine it copies", async () => {
   );
 });
 
+it.each([
+  ["a Space event", { spaceEvents: [{ topic: "orders.created" }] }, { kind: "event" }],
+  [
+    "an app event",
+    { appTriggers: [{ provider: "composio", app: "github", event: "issue", accountId: "a-1" }] },
+    { kind: "app" },
+  ],
+])("saves a new routine whose only trigger is %s", async (_, trigger, subscription) => {
+  create.mockResolvedValue(routine);
+  act(() => editor.startRoutine());
+  act(() =>
+    editor.editorProps!.onChange({ ...editor.editorProps!.draft, schedules: [], ...trigger }),
+  );
+  await act(async () => {
+    await editor.editorProps!.onSave();
+  });
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({ subscriptions: [expect.objectContaining(subscription)] }),
+  );
+});
+
 it("sends on/off only when the save changes it", async () => {
   update.mockResolvedValue(routine);
   act(() => editor.editRoutine(routine));
